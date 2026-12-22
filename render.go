@@ -86,11 +86,15 @@ var (
 	procUpdateLayeredWindow  = modUser32.NewProc("UpdateLayeredWindow")
 )
 
-func scaledSize(dpi uint32) (int32, int32) {
+func effectiveScale(dpi uint32, scalePercent int) float64 {
 	if dpi == 0 {
 		dpi = 96
 	}
-	scale := float64(dpi) / 96.0
+	return (float64(dpi) / 96.0) * (float64(NormalizeScalePercent(scalePercent)) / 100.0)
+}
+
+func scaledSize(dpi uint32, scalePercent int) (int32, int32) {
+	scale := effectiveScale(dpi, scalePercent)
 	return int32(math.Round(baseWidth * scale)), int32(math.Round(baseHeight * scale))
 }
 
@@ -306,7 +310,7 @@ type metricRow struct {
 	color uint32
 }
 
-func renderWindow(hwnd uintptr, w, h int32, dpi uint32, m Metrics, opacity uint8) error {
+func renderWindow(hwnd uintptr, w, h int32, dpi uint32, scalePercent int, m Metrics, opacity uint8) error {
 	screenDC, _, _ := procGetDC.Call(0)
 	if screenDC == 0 {
 		return fmt.Errorf("GetDC failed")
@@ -336,7 +340,7 @@ func renderWindow(hwnd uintptr, w, h int32, dpi uint32, m Metrics, opacity uint8
 	_, _, _ = procSetBkMode.Call(maskDC, transparent)
 	_, _, _ = procSetTextColor.Call(maskDC, 0x00FFFFFF)
 
-	scale := float64(dpi) / 96.0
+	scale := effectiveScale(dpi, scalePercent)
 	if scale <= 0 {
 		scale = 1.0
 	}

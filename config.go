@@ -23,6 +23,7 @@ type Config struct {
 	SnapToEdge     bool  `json:"snap_to_edge"`
 	AlwaysOnTop     bool  `json:"always_on_top"`
 	PollIntervalMs  int   `json:"poll_interval_ms"`
+	ScalePercent    int   `json:"scale_percent"`
 	LastUpdateCheck int64 `json:"last_update_check,omitempty"`
 }
 
@@ -32,7 +33,21 @@ func DefaultConfig() Config {
 		SnapToEdge:     true,
 		AlwaysOnTop:    true,
 		PollIntervalMs: 1000,
+		ScalePercent:   100,
 	}
+}
+
+func NormalizeScalePercent(v int) int {
+	if v <= 0 {
+		return 100
+	}
+	if v < 60 {
+		return 60
+	}
+	if v > 200 {
+		return 200
+	}
+	return v
 }
 
 func configPath() (string, error) {
@@ -70,6 +85,7 @@ func LoadConfigFrom(path string) (Config, error) {
 	if cfg.PollIntervalMs < 250 || cfg.PollIntervalMs > 10000 {
 		cfg.PollIntervalMs = 1000
 	}
+	cfg.ScalePercent = NormalizeScalePercent(cfg.ScalePercent)
 	return cfg, nil
 }
 
@@ -136,4 +152,20 @@ func SnapAndClamp(x, y, w, h int32, work Rect, snap bool, snapDist int32) (int32
 		y = work.Top
 	}
 	return x, y
+}
+
+// ResizeAnchor computes the top-left position for a resized window while keeping
+// right or bottom edge anchored when currently snapped near work edges.
+func ResizeAnchor(oldRect Rect, newW, newH int32, work Rect, snap bool, snapDist int32) (int32, int32) {
+	nx := oldRect.Left
+	ny := oldRect.Top
+	if snapDist >= 0 {
+		if absInt32(oldRect.Right-work.Right) <= snapDist {
+			nx = oldRect.Right - newW
+		}
+		if absInt32(oldRect.Bottom-work.Bottom) <= snapDist {
+			ny = oldRect.Bottom - newH
+		}
+	}
+	return SnapAndClamp(nx, ny, newW, newH, work, snap, snapDist)
 }

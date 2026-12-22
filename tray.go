@@ -36,6 +36,12 @@ const (
 	cmdOpacity80    = 1012
 	cmdOpacity65    = 1013
 	cmdOpacity50    = 1014
+	cmdScale80      = 1030
+	cmdScale90      = 1031
+	cmdScale100     = 1032
+	cmdScale115     = 1033
+	cmdScale130     = 1034
+	cmdScale150     = 1035
 	cmdTaskMgr      = 1020
 	cmdResetPos     = 1021
 	cmdAutoStart    = 1022
@@ -235,12 +241,44 @@ func (t *TrayManager) ShowMenu(hwnd uintptr, cfg Config, pendingUpdateTag string
 		appendMenuItem(sub, checkedFlag(cfg.Opacity < 150), cmdOpacity50, "50%")
 	}
 
+	scaleSub, _, _ := procCreatePopupMenu.Call()
+	if scaleSub != 0 {
+		defer procDestroyMenu.Call(scaleSub)
+		sp := NormalizeScalePercent(cfg.ScalePercent)
+		presets := []struct {
+			id      uintptr
+			percent int
+			label   string
+		}{
+			{cmdScale80, 80, "80%（紧凑）"},
+			{cmdScale90, 90, "90%"},
+			{cmdScale100, 100, "100%（默认）"},
+			{cmdScale115, 115, "115%"},
+			{cmdScale130, 130, "130%"},
+			{cmdScale150, 150, "150%（大号）"},
+		}
+		matched := false
+		for _, p := range presets {
+			if sp == p.percent {
+				matched = true
+			}
+			appendMenuItem(scaleSub, checkedFlag(sp == p.percent), p.id, p.label)
+		}
+		if !matched {
+			appendMenuItem(scaleSub, mfSeparator, 0, "")
+			appendMenuItem(scaleSub, mfString|mfChecked, 0, fmt.Sprintf("当前自定义 (%d%%)", sp))
+		}
+	}
+
 	appendMenuItem(menu, checkedFlag(cfg.AlwaysOnTop), cmdAlwaysOnTop, "总在最前")
 	appendMenuItem(menu, checkedFlag(cfg.Locked), cmdLocked, "锁定位置")
 	appendMenuItem(menu, checkedFlag(cfg.ClickThrough), cmdClickThrough, "鼠标穿透")
 	appendMenuItem(menu, checkedFlag(cfg.SnapToEdge), cmdSnapToEdge, "贴边吸附")
 	if sub != 0 {
 		appendMenuItem(menu, mfPopup, sub, "透明度")
+	}
+	if scaleSub != 0 {
+		appendMenuItem(menu, mfPopup, scaleSub, "大小")
 	}
 	appendMenuItem(menu, mfSeparator, 0, "")
 	appendMenuItem(menu, mfString, cmdTaskMgr, "打开任务管理器")

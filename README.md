@@ -11,6 +11,7 @@
 - **系统托盘与右键菜单**：
   - 总在最前 / 锁定位置 / 鼠标穿透 / 贴边吸附
   - 透明度预设（100% / 90% / 80% / 65% / 50%）
+  - 大小预设（80% / 90% / 100% / 115% / 130% / 150%，亦可在 `config.json` 中自定义 `scale_percent` 范围 `60`–`200`，缩放时自动保持右/底贴边锚点）
   - 打开任务管理器 / 重置位置 / 检查更新 / 开机自启 / 退出
 - **无 API 限流双通道自更新**：优先读取 GitHub Releases 静态 CDN `update.json` 清单，404 时降级解析 `/releases/latest` 的 HTTP `302 Location` 重定向；下载后校验 `SHA-256` 并自动替换重启。
 
@@ -33,7 +34,7 @@
 ```powershell
 go vet ./...
 go test -v ./...
-go build -ldflags="-H=windowsgui -s -w -X main.AppVersion=0.1.0" -o LiteMonitor.exe .
+go build -ldflags="-H=windowsgui -s -w -X main.AppVersion=0.1.1" -o LiteMonitor.exe .
 ```
 
 ## License

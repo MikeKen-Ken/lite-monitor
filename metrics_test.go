@@ -87,6 +87,7 @@ func TestConfigRoundTrip(t *testing.T) {
 		SnapToEdge:     true,
 		AlwaysOnTop:    true,
 		PollIntervalMs: 1000,
+		ScalePercent:   115,
 	}
 	if err := SaveConfigTo(p, in); err != nil {
 		t.Fatalf("SaveConfigTo: %v", err)
@@ -97,6 +98,37 @@ func TestConfigRoundTrip(t *testing.T) {
 	}
 	if out != in {
 		t.Fatalf("round-trip mismatch: got %+v want %+v", out, in)
+	}
+}
+
+func TestScaleAndResizeAnchor(t *testing.T) {
+	if got := NormalizeScalePercent(0); got != 100 {
+		t.Fatalf("NormalizeScalePercent(0) = %d, want 100", got)
+	}
+	if got := NormalizeScalePercent(20); got != 60 {
+		t.Fatalf("NormalizeScalePercent(20) = %d, want 60", got)
+	}
+	if got := NormalizeScalePercent(300); got != 200 {
+		t.Fatalf("NormalizeScalePercent(300) = %d, want 200", got)
+	}
+
+	w150, h150 := scaledSize(96, 150)
+	if w150 != 207 || h150 != 219 {
+		t.Fatalf("scaledSize(96, 150) = (%d,%d), want (207,219)", w150, h150)
+	}
+
+	work := Rect{Left: 48, Top: 0, Right: 1920, Bottom: 1080}
+	// Right-edge anchored window resized from 100% (138x146) to 80% and 130%.
+	old := Rect{Left: 1920 - 138, Top: 400, Right: 1920, Bottom: 546}
+	w80, h80 := scaledSize(96, 80)
+	nx, ny := ResizeAnchor(old, w80, h80, work, true, 16)
+	if nx+w80 != 1920 || ny != 400 {
+		t.Fatalf("resize 80%% right-anchor = (%d,%d) right=%d, want right=1920 top=400", nx, ny, nx+w80)
+	}
+	w130, h130 := scaledSize(96, 130)
+	nx, ny = ResizeAnchor(old, w130, h130, work, true, 16)
+	if nx+w130 != 1920 || ny != 400 {
+		t.Fatalf("resize 130%% right-anchor = (%d,%d) right=%d, want right=1920 top=400", nx, ny, nx+w130)
 	}
 }
 
