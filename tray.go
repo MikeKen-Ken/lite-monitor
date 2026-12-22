@@ -36,12 +36,18 @@ const (
 	cmdOpacity80    = 1012
 	cmdOpacity65    = 1013
 	cmdOpacity50    = 1014
-	cmdScale80      = 1030
-	cmdScale90      = 1031
-	cmdScale100     = 1032
-	cmdScale115     = 1033
-	cmdScale130     = 1034
-	cmdScale150     = 1035
+	cmdScale70       = 1029
+	cmdScale80       = 1030
+	cmdScale90       = 1031
+	cmdScale100      = 1032
+	cmdScale115      = 1033
+	cmdScale130      = 1034
+	cmdScale150      = 1035
+	cmdFontScale85   = 1050
+	cmdFontScale100  = 1051
+	cmdFontScale110  = 1052
+	cmdFontScale120  = 1053
+	cmdFontScale135  = 1054
 	cmdThemeObsidian = 1040
 	cmdThemeSlate    = 1041
 	cmdThemeMidnight = 1042
@@ -254,6 +260,7 @@ func (t *TrayManager) ShowMenu(hwnd uintptr, cfg Config, pendingUpdateTag string
 			percent int
 			label   string
 		}{
+			{cmdScale70, 70, "70%（极小）"},
 			{cmdScale80, 80, "80%（紧凑）"},
 			{cmdScale90, 90, "90%"},
 			{cmdScale100, 100, "100%（默认）"},
@@ -271,6 +278,34 @@ func (t *TrayManager) ShowMenu(hwnd uintptr, cfg Config, pendingUpdateTag string
 		if !matched {
 			appendMenuItem(scaleSub, mfSeparator, 0, "")
 			appendMenuItem(scaleSub, mfString|mfChecked, 0, fmt.Sprintf("当前自定义 (%d%%)", sp))
+		}
+	}
+
+	fontSub, _, _ := procCreatePopupMenu.Call()
+	if fontSub != 0 {
+		defer procDestroyMenu.Call(fontSub)
+		fp := NormalizeFontScalePercent(cfg.FontScalePercent)
+		fontPresets := []struct {
+			id      uintptr
+			percent int
+			label   string
+		}{
+			{cmdFontScale85, 85, "85%（小）"},
+			{cmdFontScale100, 100, "100%（默认）"},
+			{cmdFontScale110, 110, "110%（稍大）"},
+			{cmdFontScale120, 120, "120%（大）"},
+			{cmdFontScale135, 135, "135%（超大）"},
+		}
+		matchedFont := false
+		for _, p := range fontPresets {
+			if fp == p.percent {
+				matchedFont = true
+			}
+			appendMenuItem(fontSub, checkedFlag(fp == p.percent), p.id, p.label)
+		}
+		if !matchedFont {
+			appendMenuItem(fontSub, mfSeparator, 0, "")
+			appendMenuItem(fontSub, mfString|mfChecked, 0, fmt.Sprintf("当前自定义 (%d%%)", fp))
 		}
 	}
 
@@ -293,6 +328,9 @@ func (t *TrayManager) ShowMenu(hwnd uintptr, cfg Config, pendingUpdateTag string
 	}
 	if scaleSub != 0 {
 		appendMenuItem(menu, mfPopup, scaleSub, "大小")
+	}
+	if fontSub != 0 {
+		appendMenuItem(menu, mfPopup, fontSub, "字体大小")
 	}
 	if themeSub != 0 {
 		appendMenuItem(menu, mfPopup, themeSub, "主题")

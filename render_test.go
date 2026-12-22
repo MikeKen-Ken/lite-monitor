@@ -153,8 +153,8 @@ func TestThemesAndContrast(t *testing.T) {
 }
 
 func TestMainCardRowRectGeometry(t *testing.T) {
-	for _, scalePct := range []int{80, 100, 115, 150} {
-		w, h := scaledSize(96, scalePct)
+	for _, scalePct := range []int{70, 80, 100, 115, 150} {
+		w, h := scaledSize(96, scalePct, 100)
 		var prev Rect
 		for row := 0; row < 5; row++ {
 			rc := MainCardRowRect(row, w, h, 96, scalePct)
@@ -251,7 +251,7 @@ func TestRenderMainCardVisuals(t *testing.T) {
 	// Verify rendering across all 4 themes at 150% crisp HiDPI (144 DPI, 100% scale -> 222x243)
 	// and also verify standard 96 DPI 100% (148x162) runs cleanly.
 	dpi := uint32(144)
-	w, h := scaledSize(dpi, 100)
+	w, h := scaledSize(dpi, 100, 100)
 
 	canvasDC, canvasBmp, canvasPx, err := createDIB(screenDC, w, h)
 	if err != nil {
@@ -274,7 +274,7 @@ func TestRenderMainCardVisuals(t *testing.T) {
 	_, _, _ = procSetTextColor.Call(maskDC, 0x00FFFFFF)
 
 	for _, th := range AllThemes() {
-		renderMainCardPixels(canvasPx, maskPx, w, h, dpi, 100, th, sample, 1, 0, maskDC)
+		renderMainCardPixels(canvasPx, maskPx, w, h, dpi, 100, 100, th, sample, 1, 0, maskDC)
 
 		// Verify card rendered non-empty pixels with transparent corners.
 		if canvasPx[3] != 0 {
@@ -294,31 +294,52 @@ func TestRenderMainCardVisuals(t *testing.T) {
 		}
 	}
 
-	// Also verify 96 DPI 100% renders cleanly with unavailable GPU (-1).
-	w96, h96 := scaledSize(96, 100)
-	c96DC, c96Bmp, c96Px, err := createDIB(screenDC, w96, h96)
-	if err != nil {
-		t.Fatalf("createDIB 96dpi canvas: %v", err)
-	}
-	defer procDeleteObject.Call(c96Bmp)
-	defer procDeleteDC.Call(c96DC)
-	old96C, _, _ := procSelectObject.Call(c96DC, c96Bmp)
-	defer procSelectObject.Call(c96DC, old96C)
+	// Also verify compact 96 DPI presets (100%, 80%, 80%+font120%, 70%) render cleanly without clipping.
+	for _, tc := range []struct {
+		name string
+		sp   int
+		fp   int
+		m    Metrics
+	}{
+		{"main_compact_100.png", 100, 100, sample},
+		{"main_compact_80.png", 80, 100, sample},
+		{"main_compact_80_font120.png", 80, 120, sample},
+		{"main_compact_70.png", 70, 100, sample},
+		{"main_nogpu_96.png", 100, 100, Metrics{CPU: 12, GPU: -1, Mem: 54, UpBps: 0, DownBps: 1024}},
+	} {
+		wc, hc := scaledSize(96, tc.sp, tc.fp)
+		cDC, cBmp, cPx, err := createDIB(screenDC, wc, hc)
+		if err != nil {
+			t.Fatalf("createDIB %s canvas: %v", tc.name, err)
+		}
+		mDC, mBmp, mPx, err := createDIB(screenDC, wc, hc)
+		if err != nil {
+			procDeleteObject.Call(cBmp)
+			procDeleteDC.Call(cDC)
+			t.Fatalf("createDIB %s mask: %v", tc.name, err)
+		}
+		oldC, _, _ := procSelectObject.Call(cDC, cBmp)
+		oldM, _, _ := procSelectObject.Call(mDC, mBmp)
+		_, _, _ = procSetBkMode.Call(mDC, transparent)
+		_, _, _ = procSetTextColor.Call(mDC, 0x00FFFFFF)
 
-	m96DC, m96Bmp, m96Px, err := createDIB(screenDC, w96, h96)
-	if err != nil {
-		t.Fatalf("createDIB 96dpi mask: %v", err)
-	}
-	defer procDeleteObject.Call(m96Bmp)
-	defer procDeleteDC.Call(m96DC)
-	old96M, _, _ := procSelectObject.Call(m96DC, m96Bmp)
-	defer procSelectObject.Call(m96DC, old96M)
-	_, _, _ = procSetBkMode.Call(m96DC, transparent)
-	_, _, _ = procSetTextColor.Call(m96DC, 0x00FFFFFF)
+		renderMainCardPixels(cPx, mPx, wc, hc, 96, tc.sp, tc.fp, GetTheme(ThemeObsidian), tc.m, -1, 3, mDC)
+		if cPx[3] != 0 {
+			t.Errorf("%s corner alpha = %d, want 0", tc.name, cPx[3])
+		}
+		if dumpDir != "" {
+			outPath := filepath.Join(dumpDir, tc.name)
+			if err := saveBGRAToPNG(outPath, cPx, int(wc), int(hc)); err != nil {
+				t.Fatalf("saveBGRAToPNG(%s): %v", outPath, err)
+			}
+			t.Logf("dumped %s (%dx%d)", outPath, wc, hc)
+		}
 
-	noGPU := Metrics{CPU: 12, GPU: -1, Mem: 54, UpBps: 0, DownBps: 1024}
-	renderMainCardPixels(c96Px, m96Px, w96, h96, 96, 100, GetTheme(ThemeObsidian), noGPU, -1, 3, m96DC)
-	if c96Px[3] != 0 {
-		t.Errorf("96dpi corner alpha = %d, want 0", c96Px[3])
+		procSelectObject.Call(mDC, oldM)
+		procSelectObject.Call(cDC, oldC)
+		procDeleteObject.Call(mBmp)
+		procDeleteDC.Call(mDC)
+		procDeleteObject.Call(cBmp)
+		procDeleteDC.Call(cDC)
 	}
 }

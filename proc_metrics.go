@@ -67,6 +67,20 @@ var (
 )
 
 func (k DetailKind) Title(limit int) string {
+	if limit <= 0 {
+		switch k {
+		case DetailCPU:
+			return "CPU 占用排行"
+		case DetailGPU:
+			return "GPU 占用排行"
+		case DetailMem:
+			return "内存占用排行"
+		case DetailNet:
+			return "网络活动排行"
+		default:
+			return "进程占用"
+		}
+	}
 	switch k {
 	case DetailCPU:
 		return fmt.Sprintf("CPU 占用 Top %d", limit)

@@ -23,19 +23,21 @@ type Config struct {
 	SnapToEdge     bool  `json:"snap_to_edge"`
 	AlwaysOnTop     bool  `json:"always_on_top"`
 	PollIntervalMs  int    `json:"poll_interval_ms"`
-	ScalePercent    int    `json:"scale_percent"`
-	Theme           string `json:"theme"`
-	LastUpdateCheck int64  `json:"last_update_check,omitempty"`
+	ScalePercent     int    `json:"scale_percent"`
+	FontScalePercent int    `json:"font_scale_percent"`
+	Theme            string `json:"theme"`
+	LastUpdateCheck  int64  `json:"last_update_check,omitempty"`
 }
 
 func DefaultConfig() Config {
 	return Config{
-		Opacity:        220,
-		SnapToEdge:     true,
-		AlwaysOnTop:    true,
-		PollIntervalMs: 1000,
-		ScalePercent:   100,
-		Theme:          "obsidian",
+		Opacity:          220,
+		SnapToEdge:       true,
+		AlwaysOnTop:      true,
+		PollIntervalMs:   1000,
+		ScalePercent:     100,
+		FontScalePercent: 100,
+		Theme:            "obsidian",
 	}
 }
 
@@ -48,6 +50,19 @@ func NormalizeScalePercent(v int) int {
 	}
 	if v > 200 {
 		return 200
+	}
+	return v
+}
+
+func NormalizeFontScalePercent(v int) int {
+	if v <= 0 {
+		return 100
+	}
+	if v < 80 {
+		return 80
+	}
+	if v > 145 {
+		return 145
 	}
 	return v
 }
@@ -88,6 +103,7 @@ func LoadConfigFrom(path string) (Config, error) {
 		cfg.PollIntervalMs = 1000
 	}
 	cfg.ScalePercent = NormalizeScalePercent(cfg.ScalePercent)
+	cfg.FontScalePercent = NormalizeFontScalePercent(cfg.FontScalePercent)
 	cfg.Theme = NormalizeThemeID(cfg.Theme)
 	return cfg, nil
 }

@@ -12,13 +12,15 @@ import (
 )
 
 const (
-	popupBaseWidth  = 296
-	popupBaseHeight = 356
-	popupLimit      = 8
-	popupGapPx      = 8
+	popupBaseWidth   = 296
+	popupBaseHeight  = 436
+	popupVisibleRows = 12
+	popupFetchLimit  = 50
+	popupGapPx       = 8
 
 	wmActivate     = 0x0006
 	wmKeyDown      = 0x0100
+	wmMouseWheel   = 0x020A
 	vkEscape       = 0x1B
 	waInactive     = 0
 	dtEndEllipsis  = 0x00008000
@@ -83,9 +85,14 @@ func detailKindToMainRow(k DetailKind) int {
 	}
 }
 
-func popupScaledSize(dpi uint32, scalePercent int) (int32, int32) {
+func popupScaledSize(dpi uint32, scalePercent, fontScalePercent int) (int32, int32) {
 	scale := effectiveScale(dpi, scalePercent)
-	return int32(math.Round(popupBaseWidth * scale)), int32(math.Round(popupBaseHeight * scale))
+	f := float64(NormalizeFontScalePercent(fontScalePercent)) / 100.0
+	mul := 1.0
+	if f > 1.0 {
+		mul = 1.0 + (f-1.0)*0.32
+	}
+	return int32(math.Round(popupBaseWidth * scale * mul)), int32(math.Round(popupBaseHeight * scale * mul))
 }
 
 // PopupPlacement places the detail popup beside mainRect, preferring the left side
@@ -102,7 +109,7 @@ func PopupPlacement(mainRect Rect, popW, popH int32, work Rect, gap int32) (int3
 // HitTestRow maps a client Y coordinate inside the main floating card to row index 0..4,
 // returning -1 when outside rows (such as on the divider gap or outer margin).
 func HitTestRow(clientY, winH int32, dpi uint32, scalePercent int) int {
-	w, _ := scaledSize(dpi, scalePercent)
+	w, _ := scaledSize(dpi, scalePercent, 100)
 	for i := 0; i < 5; i++ {
 		rc := MainCardRowRect(i, w, winH, dpi, scalePercent)
 		if clientY >= rc.Top && clientY < rc.Bottom {
@@ -194,10 +201,10 @@ func computePopupLayout(w, h int32, dpi uint32, scalePercent int) popupLayout {
 	footerDivY := int(h - footerH - s(2))
 	listBot := int32(footerDivY) - s(3)
 	if listBot <= listTop {
-		listBot = listTop + popupLimit
+		listBot = listTop + popupVisibleRows
 	}
 	listRC := Rect{Left: padX, Top: listTop, Right: w - padX, Bottom: listBot}
-	rowH := float64(listBot-listTop) / float64(popupLimit)
+	rowH := float64(listBot-listTop) / float64(popupVisibleRows)
 
 	footerRC := Rect{Left: padX, Top: int32(footerDivY) + s(3), Right: w - padX, Bottom: h - s(5)}
 	btnGap := s(6)
@@ -245,12 +252,26 @@ func PopupTabHitTest(lx, ly, w, h int32, dpi uint32, scalePercent int) DetailKin
 	return DetailNone
 }
 
+func clampScrollOffset(offset, total, visible int) int {
+	if visible <= 0 || total <= visible {
+		return 0
+	}
+	maxOff := total - visible
+	if offset < 0 {
+		return 0
+	}
+	if offset > maxOff {
+		return maxOff
+	}
+	return offset
+}
+
 func PopupProcRowHitTest(lx, ly, w, h int32, dpi uint32, scalePercent int, rowCount int) int {
 	if rowCount <= 0 {
 		return -1
 	}
-	if rowCount > popupLimit {
-		rowCount = popupLimit
+	if rowCount > popupVisibleRows {
+		rowCount = popupVisibleRows
 	}
 	lay := computePopupLayout(w, h, dpi, scalePercent)
 	for i := 0; i < rowCount; i++ {
@@ -277,19 +298,21 @@ func PopupFooterHitTest(lx, ly, w, h int32, dpi uint32, scalePercent int, kind D
 
 // PopupRenderState holds all state required to render one frame of the detail popup.
 type PopupRenderState struct {
-	ThemeID      string
-	Kind         DetailKind
-	Metrics      Metrics
-	History      HistorySnapshot
-	Entries      []ProcEntry
-	NetEntries   []NetProcEntry
-	NetHasSpeed  bool
-	Elevated     bool
-	Primed       bool
-	HoverTab     DetailKind
-	HoverClose   bool
-	HoverProcRow int
-	HoverFooter  int
+	ThemeID          string
+	FontScalePercent int
+	Kind             DetailKind
+	Metrics          Metrics
+	History          HistorySnapshot
+	Entries          []ProcEntry
+	NetEntries       []NetProcEntry
+	NetHasSpeed      bool
+	Elevated         bool
+	Primed           bool
+	HoverTab         DetailKind
+	HoverClose       bool
+	HoverProcRow     int
+	HoverFooter      int
+	ScrollOffset     int
 }
 
 type DetailPopup struct {
@@ -308,15 +331,16 @@ type DetailPopup struct {
 	hoverProcRow  int
 	hoverFooter   int
 
-	mu          sync.Mutex
-	kind        DetailKind
-	entries     []ProcEntry
-	netEntries  []NetProcEntry
-	netHasSpeed bool
-	primed      bool
-	visible     bool
-	stopCh      chan struct{}
-	wg          sync.WaitGroup
+	mu           sync.Mutex
+	kind         DetailKind
+	entries      []ProcEntry
+	netEntries   []NetProcEntry
+	netHasSpeed  bool
+	primed       bool
+	visible      bool
+	scrollOffset int
+	stopCh       chan struct{}
+	wg           sync.WaitGroup
 }
 
 func NewDetailPopup(app *App, sampler *Sampler) *DetailPopup {
@@ -347,7 +371,7 @@ func NewDetailPopup(app *App, sampler *Sampler) *DetailPopup {
 	_, _, _ = procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 
 	exStyle := uint32(wsExLayered | wsExToolWindow | wsExTopmost)
-	w, h := popupScaledSize(app.dpi, app.cfg.ScalePercent)
+	w, h := popupScaledSize(app.dpi, app.cfg.ScalePercent, app.cfg.FontScalePercent)
 	hwnd, _, _ := procCreateWindowExW.Call(
 		uintptr(exStyle),
 		uintptr(unsafe.Pointer(clsName)),
@@ -434,6 +458,7 @@ func (d *DetailPopup) openKind(kind DetailKind) {
 	d.netHasSpeed = false
 	d.primed = false
 	d.visible = true
+	d.scrollOffset = 0
 	stopCh := make(chan struct{})
 	d.stopCh = stopCh
 	d.mu.Unlock()
@@ -507,7 +532,7 @@ func (d *DetailPopup) pollLoop(kind DetailKind, stopCh <-chan struct{}) {
 
 	sampleAndPost := func() {
 		if kind == DetailNet {
-			netEntries, hasSpeed := SampleNetworkTop(popupLimit, d.netTracker)
+			netEntries, hasSpeed := SampleNetworkTop(popupFetchLimit, d.netTracker)
 			d.mu.Lock()
 			if !d.visible || d.kind != kind || d.stopCh != stopCh {
 				d.mu.Unlock()
@@ -515,19 +540,21 @@ func (d *DetailPopup) pollLoop(kind DetailKind, stopCh <-chan struct{}) {
 			}
 			d.netEntries = netEntries
 			d.netHasSpeed = hasSpeed
+			d.scrollOffset = clampScrollOffset(d.scrollOffset, len(netEntries), popupVisibleRows)
 			d.primed = true
 			d.mu.Unlock()
 			_, _, _ = procPostMessageW.Call(d.hwnd, wmPopupUpdated, 0, 0)
 			return
 		}
 
-		entries, primed := d.sampler.SampleTop(kind, popupLimit)
+		entries, primed := d.sampler.SampleTop(kind, popupFetchLimit)
 		d.mu.Lock()
 		if !d.visible || d.kind != kind || d.stopCh != stopCh {
 			d.mu.Unlock()
 			return
 		}
 		d.entries = entries
+		d.scrollOffset = clampScrollOffset(d.scrollOffset, len(entries), popupVisibleRows)
 		d.primed = primed
 		d.mu.Unlock()
 		_, _, _ = procPostMessageW.Call(d.hwnd, wmPopupUpdated, 0, 0)
@@ -562,7 +589,7 @@ func (d *DetailPopup) repositionAndPaint() {
 	var mainRC Rect
 	_, _, _ = procGetWindowRect.Call(d.owner, uintptr(unsafe.Pointer(&mainRC)))
 	work := getWindowWorkArea(d.owner)
-	w, h := popupScaledSize(d.app.dpi, d.app.cfg.ScalePercent)
+	w, h := popupScaledSize(d.app.dpi, d.app.cfg.ScalePercent, d.app.cfg.FontScalePercent)
 	x, y := PopupPlacement(mainRC, w, h, work, popupGapPx)
 	_, _, _ = procSetWindowPos.Call(
 		d.hwnd,
@@ -577,10 +604,18 @@ func (d *DetailPopup) repositionAndPaint() {
 func (d *DetailPopup) snapshotRowCount() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	total := len(d.entries)
 	if d.kind == DetailNet {
-		return len(d.netEntries)
+		total = len(d.netEntries)
 	}
-	return len(d.entries)
+	vis := total - d.scrollOffset
+	if vis < 0 {
+		return 0
+	}
+	if vis > popupVisibleRows {
+		return popupVisibleRows
+	}
+	return vis
 }
 
 func (d *DetailPopup) paint(w, h int32) {
@@ -593,6 +628,12 @@ func (d *DetailPopup) paint(w, h int32) {
 	netEntries := append([]NetProcEntry(nil), d.netEntries...)
 	netHasSpeed := d.netHasSpeed
 	primed := d.primed
+	total := len(entries)
+	if kind == DetailNet {
+		total = len(netEntries)
+	}
+	scrollOff := clampScrollOffset(d.scrollOffset, total, popupVisibleRows)
+	d.scrollOffset = scrollOff
 	d.mu.Unlock()
 
 	if kind == DetailNone {
@@ -608,19 +649,21 @@ func (d *DetailPopup) paint(w, h int32) {
 	}
 
 	st := PopupRenderState{
-		ThemeID:      d.app.cfg.Theme,
-		Kind:         kind,
-		Metrics:      m,
-		History:      hist,
-		Entries:      entries,
-		NetEntries:   netEntries,
-		NetHasSpeed:  netHasSpeed,
-		Elevated:     IsProcessElevated(),
-		Primed:       primed,
-		HoverTab:     d.hoverTab,
-		HoverClose:   d.hoverClose,
-		HoverProcRow: d.hoverProcRow,
-		HoverFooter:  d.hoverFooter,
+		ThemeID:          d.app.cfg.Theme,
+		FontScalePercent: d.app.cfg.FontScalePercent,
+		Kind:             kind,
+		Metrics:          m,
+		History:          hist,
+		Entries:          entries,
+		NetEntries:       netEntries,
+		NetHasSpeed:      netHasSpeed,
+		Elevated:         IsProcessElevated(),
+		Primed:           primed,
+		HoverTab:         d.hoverTab,
+		HoverClose:       d.hoverClose,
+		HoverProcRow:     d.hoverProcRow,
+		HoverFooter:      d.hoverFooter,
+		ScrollOffset:     scrollOff,
 	}
 	_ = renderPopup(d.hwnd, w, h, d.app.dpi, d.app.cfg.ScalePercent, st, d.app.cfg.Opacity)
 }
@@ -705,9 +748,10 @@ func relaunchSelfElevated() bool {
 	return r1 > 32
 }
 
-func (d *DetailPopup) showProcContextMenu(rowIdx int) {
+func (d *DetailPopup) showProcContextMenu(visibleRowIdx int) {
 	d.mu.Lock()
 	kind := d.kind
+	rowIdx := d.scrollOffset + visibleRowIdx
 	var name string
 	var pid uint32
 	if kind == DetailNet {
@@ -770,7 +814,7 @@ func popupWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
 	case wmPopupUpdated:
 		if d.IsVisible() {
-			w, h := popupScaledSize(d.app.dpi, d.app.cfg.ScalePercent)
+			w, h := popupScaledSize(d.app.dpi, d.app.cfg.ScalePercent, d.app.cfg.FontScalePercent)
 			d.paint(w, h)
 		}
 		return 0
@@ -800,6 +844,30 @@ func popupWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			return 0
 		}
 
+	case wmMouseWheel:
+		delta := int16((wParam >> 16) & 0xFFFF)
+		if delta != 0 {
+			step := 3
+			d.mu.Lock()
+			total := len(d.entries)
+			if d.kind == DetailNet {
+				total = len(d.netEntries)
+			}
+			oldOff := d.scrollOffset
+			nextOff := oldOff + step
+			if delta > 0 {
+				nextOff = oldOff - step
+			}
+			nextOff = clampScrollOffset(nextOff, total, popupVisibleRows)
+			d.scrollOffset = nextOff
+			d.mu.Unlock()
+			if nextOff != oldOff {
+				w, h := popupScaledSize(d.app.dpi, d.app.cfg.ScalePercent, d.app.cfg.FontScalePercent)
+				d.paint(w, h)
+			}
+		}
+		return 0
+
 	case wmMouseMove:
 		if !d.trackingMouse {
 			tme := trackMouseEventStruct{
@@ -814,7 +882,7 @@ func popupWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 		lx := int32(int16(lParam & 0xFFFF))
 		ly := int32(int16((lParam >> 16) & 0xFFFF))
-		w, h := popupScaledSize(d.app.dpi, d.app.cfg.ScalePercent)
+		w, h := popupScaledSize(d.app.dpi, d.app.cfg.ScalePercent, d.app.cfg.FontScalePercent)
 		dpi, sp := d.app.dpi, d.app.cfg.ScalePercent
 		kind := d.ActiveKind()
 		elevated := IsProcessElevated()
@@ -841,7 +909,7 @@ func popupWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	case wmMouseLeave:
 		d.trackingMouse = false
 		if d.clearHoverState() && d.IsVisible() {
-			w, h := popupScaledSize(d.app.dpi, d.app.cfg.ScalePercent)
+			w, h := popupScaledSize(d.app.dpi, d.app.cfg.ScalePercent, d.app.cfg.FontScalePercent)
 			d.paint(w, h)
 		}
 		return 0
@@ -859,7 +927,7 @@ func popupWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	case wmLButtonUp:
 		lx := int32(int16(lParam & 0xFFFF))
 		ly := int32(int16((lParam >> 16) & 0xFFFF))
-		w, h := popupScaledSize(d.app.dpi, d.app.cfg.ScalePercent)
+		w, h := popupScaledSize(d.app.dpi, d.app.cfg.ScalePercent, d.app.cfg.FontScalePercent)
 		dpi, sp := d.app.dpi, d.app.cfg.ScalePercent
 		kind := d.ActiveKind()
 		elevated := IsProcessElevated()
@@ -888,7 +956,7 @@ func popupWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	case wmRButtonUp:
 		lx := int32(int16(lParam & 0xFFFF))
 		ly := int32(int16((lParam >> 16) & 0xFFFF))
-		w, h := popupScaledSize(d.app.dpi, d.app.cfg.ScalePercent)
+		w, h := popupScaledSize(d.app.dpi, d.app.cfg.ScalePercent, d.app.cfg.FontScalePercent)
 		rowIdx := PopupProcRowHitTest(lx, ly, w, h, d.app.dpi, d.app.cfg.ScalePercent, d.snapshotRowCount())
 		if rowIdx >= 0 {
 			d.showProcContextMenu(rowIdx)
@@ -1005,18 +1073,30 @@ func renderPopupPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePer
 	lay := computePopupLayout(w, h, dpi, scalePercent)
 	scale := lay.scale
 	s := func(v float64) int32 { return int32(math.Round(v * scale)) }
+	fScale := effectiveFontScale(dpi, scalePercent, st.FontScalePercent)
+	maxF := scale * 1.24
+	if fScale > maxF {
+		fScale = maxF
+	}
+	fs := func(v float64) int32 {
+		px := int32(math.Round(v * fScale))
+		if px < 9 {
+			return 9
+		}
+		return px
+	}
 
 	drawGlassCard(canvasPx, int(w), int(h), 12.0*scale, math.Max(1.0, 1.0*scale), th)
 
-	titleFont := makeUIFont(s(12.5), fwBold, "Microsoft YaHei UI", "Segoe UI")
-	tabFont := makeUIFont(s(11.0), fwSemiBold, "Microsoft YaHei UI", "Segoe UI")
-	tabActiveFont := makeUIFont(s(11.0), fwBold, "Microsoft YaHei UI", "Segoe UI")
-	bigFont := makeUIFont(s(22.0), fwBold, "Segoe UI", "Microsoft YaHei UI")
-	netValFont := makeUIFont(s(12.0), fwBold, "Segoe UI", "Microsoft YaHei UI")
-	rowFont := makeUIFont(s(11.0), fwSemiBold, "Microsoft YaHei UI", "Segoe UI")
-	valFont := makeUIFont(s(10.8), fwBold, "Segoe UI", "Microsoft YaHei UI")
-	smallFont := makeUIFont(s(9.8), fwSemiBold, "Microsoft YaHei UI", "Segoe UI")
-	hdrFont := makeUIFont(s(9.5), fwSemiBold, "Microsoft YaHei UI", "Segoe UI")
+	titleFont := makeUIFont(fs(12.5), fwBold, "Microsoft YaHei UI", "Segoe UI")
+	tabFont := makeUIFont(fs(11.0), fwSemiBold, "Microsoft YaHei UI", "Segoe UI")
+	tabActiveFont := makeUIFont(fs(11.0), fwBold, "Microsoft YaHei UI", "Segoe UI")
+	bigFont := makeUIFont(fs(21.5), fwBold, "Segoe UI", "Microsoft YaHei UI")
+	netValFont := makeUIFont(fs(12.0), fwBold, "Segoe UI", "Microsoft YaHei UI")
+	rowFont := makeUIFont(fs(11.0), fwSemiBold, "Microsoft YaHei UI", "Segoe UI")
+	valFont := makeUIFont(fs(10.8), fwBold, "Segoe UI", "Microsoft YaHei UI")
+	smallFont := makeUIFont(fs(9.8), fwSemiBold, "Microsoft YaHei UI", "Segoe UI")
+	hdrFont := makeUIFont(fs(9.5), fwSemiBold, "Microsoft YaHei UI", "Segoe UI")
 	for _, f := range []uintptr{titleFont, tabFont, tabActiveFont, bigFont, netValFont, rowFont, valFont, smallFont, hdrFont} {
 		if f != 0 {
 			defer procDeleteObject.Call(f)
@@ -1045,7 +1125,7 @@ func renderPopupPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePer
 	drawRoundedPill(canvasPx, int(w), int(h), dotRC, float64(dotSize)*0.5, dotCol, 0)
 
 	titleTextRC := Rect{Left: dotRC.Right + s(7), Top: lay.titleRC.Top, Right: lay.titleRC.Right, Bottom: lay.titleRC.Bottom}
-	drawTextLuminance(canvasPx, maskPx, int(w), int(h), maskDC, titleFont, st.Kind.Title(popupLimit),
+	drawTextLuminance(canvasPx, maskPx, int(w), int(h), maskDC, titleFont, st.Kind.Title(0),
 		titleTextRC, dtLeft|dtVCenter|dtSingleLn, th.ValueDefaultARGB)
 
 	closeFill := uint32(0)
@@ -1192,6 +1272,17 @@ func renderPopupPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePer
 	}
 
 	// 4. Column header row
+	totalRows := len(st.Entries)
+	if st.Kind == DetailNet {
+		totalRows = len(st.NetEntries)
+	}
+	startIdx := clampScrollOffset(st.ScrollOffset, totalRows, popupVisibleRows)
+	endIdx := startIdx + popupVisibleRows
+	if endIdx > totalRows {
+		endIdx = totalRows
+	}
+	hasScroll := totalRows > popupVisibleRows
+
 	leftHdr := "进程"
 	rightHdr := "占用"
 	switch st.Kind {
@@ -1203,24 +1294,24 @@ func renderPopupPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePer
 		rightHdr = "内存"
 	case DetailNet:
 		if st.NetHasSpeed {
-			leftHdr = "进程 (ETW 实时速率)"
+			leftHdr = "进程 (ETW)"
 			rightHdr = "上行 / 下行"
 		} else {
-			leftHdr = "进程 (活跃连接)"
+			leftHdr = "进程 (连接)"
 			rightHdr = "连接数"
 		}
 	}
+	if st.Primed && hasScroll {
+		leftHdr = fmt.Sprintf("%s · %d-%d/%d 滚轮", leftHdr, startIdx+1, endIdx, totalRows)
+	} else if st.Primed && totalRows > 0 {
+		leftHdr = fmt.Sprintf("%s · %d 项", leftHdr, totalRows)
+	}
 	drawTextLuminance(canvasPx, maskPx, int(w), int(h), maskDC, hdrFont, leftHdr,
-		lay.colHdrRC, dtLeft|dtVCenter|dtSingleLn, th.MutedARGB)
+		lay.colHdrRC, dtLeft|dtVCenter|dtSingleLn|dtEndEllipsis, th.MutedARGB)
 	drawTextLuminance(canvasPx, maskPx, int(w), int(h), maskDC, hdrFont, rightHdr,
 		lay.colHdrRC, dtRight|dtVCenter|dtSingleLn, th.MutedARGB)
 
-	// 5. Top 8 process rows (with unified slim bottom micro progress bars — zero text overlap)
-	rowCount := len(st.Entries)
-	if st.Kind == DetailNet {
-		rowCount = len(st.NetEntries)
-	}
-
+	// 5. Scrollable process rows (12 visible, up to Top 50 fetched, unified slim bottom progress bars)
 	barH := int32(math.Round(2.0 * scale))
 	if barH < 2 {
 		barH = 2
@@ -1237,7 +1328,7 @@ func renderPopupPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePer
 	if !st.Primed {
 		drawTextLuminance(canvasPx, maskPx, int(w), int(h), maskDC, rowFont, "正在采集进程数据...",
 			lay.listRC, dtCenter|dtVCenter|dtSingleLn, th.MutedARGB)
-	} else if rowCount == 0 {
+	} else if totalRows == 0 {
 		drawTextLuminance(canvasPx, maskPx, int(w), int(h), maskDC, rowFont, "当前暂无明显活动进程",
 			lay.listRC, dtCenter|dtVCenter|dtSingleLn, th.MutedARGB)
 	} else {
@@ -1246,13 +1337,14 @@ func renderPopupPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePer
 			valW = s(96)
 		}
 		textInsetX := s(6)
+		scrollReserve := int32(0)
+		if hasScroll {
+			scrollReserve = s(6)
+		}
 
 		if st.Kind == DetailNet {
 			var maxScore float64 = 1
-			for i, e := range st.NetEntries {
-				if i >= popupLimit {
-					break
-				}
+			for _, e := range st.NetEntries {
 				var sc float64
 				if st.NetHasSpeed {
 					sc = float64(e.UpBps + e.DownBps)
@@ -1263,13 +1355,12 @@ func renderPopupPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePer
 					maxScore = sc
 				}
 			}
-			for i, e := range st.NetEntries {
-				if i >= popupLimit {
-					break
-				}
-				rowRC := lay.procRowRect(i)
+			for visIdx := 0; visIdx < endIdx-startIdx; visIdx++ {
+				e := st.NetEntries[startIdx+visIdx]
+				rowRC := lay.procRowRect(visIdx)
+				rowRC.Right -= scrollReserve
 				pillRC := Rect{Left: rowRC.Left, Top: rowRC.Top, Right: rowRC.Right, Bottom: rowRC.Bottom - s(1)}
-				if i == st.HoverProcRow {
+				if visIdx == st.HoverProcRow {
 					drawRoundedPill(canvasPx, int(w), int(h), pillRC, 5.0*scale, th.HoverBgARGB, 0)
 				}
 
@@ -1278,7 +1369,7 @@ func renderPopupPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePer
 				textBot := barTop - s(1)
 				nameRight := rowRC.Right - textInsetX - valW - s(4)
 				nameCol := th.LabelARGB
-				if i == st.HoverProcRow {
+				if visIdx == st.HoverProcRow {
 					nameCol = th.ValueDefaultARGB
 				}
 				drawTextLuminance(canvasPx, maskPx, int(w), int(h), maskDC, rowFont, FormatProcDisplayName(e.Name, e.Count),
@@ -1315,15 +1406,12 @@ func renderPopupPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePer
 				drawProgressBar(canvasPx, int(w), int(h), barRC, frac, trackCol, withAlpha(barCol, barFillAlpha))
 			}
 		} else {
-			// Compute sensible relative scale floor so small top consumers still show readable bars.
+			// Compute sensible relative scale floor across the full list so bars remain consistent while scrolling.
 			var denom float64 = 1
 			switch st.Kind {
 			case DetailCPU:
 				denom = 25.0
-				for i, e := range st.Entries {
-					if i >= popupLimit {
-						break
-					}
+				for _, e := range st.Entries {
 					if e.CPUPct > denom {
 						denom = e.CPUPct
 					}
@@ -1333,10 +1421,7 @@ func renderPopupPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePer
 				}
 			case DetailGPU:
 				denom = 25.0
-				for i, e := range st.Entries {
-					if i >= popupLimit {
-						break
-					}
+				for _, e := range st.Entries {
 					if float64(e.GPUPct) > denom {
 						denom = float64(e.GPUPct)
 					}
@@ -1346,10 +1431,7 @@ func renderPopupPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePer
 				}
 			case DetailMem:
 				var maxM uint64 = 1
-				for i, e := range st.Entries {
-					if i >= popupLimit {
-						break
-					}
+				for _, e := range st.Entries {
 					if e.MemBytes > maxM {
 						maxM = e.MemBytes
 					}
@@ -1357,13 +1439,12 @@ func renderPopupPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePer
 				denom = float64(maxM)
 			}
 
-			for i, e := range st.Entries {
-				if i >= popupLimit {
-					break
-				}
-				rowRC := lay.procRowRect(i)
+			for visIdx := 0; visIdx < endIdx-startIdx; visIdx++ {
+				e := st.Entries[startIdx+visIdx]
+				rowRC := lay.procRowRect(visIdx)
+				rowRC.Right -= scrollReserve
 				pillRC := Rect{Left: rowRC.Left, Top: rowRC.Top, Right: rowRC.Right, Bottom: rowRC.Bottom - s(1)}
-				if i == st.HoverProcRow {
+				if visIdx == st.HoverProcRow {
 					drawRoundedPill(canvasPx, int(w), int(h), pillRC, 5.0*scale, th.HoverBgARGB, 0)
 				}
 
@@ -1390,7 +1471,7 @@ func renderPopupPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePer
 				textBot := barTop - s(1)
 				nameRight := rowRC.Right - textInsetX - valW - s(4)
 				nameCol := th.LabelARGB
-				if i == st.HoverProcRow {
+				if visIdx == st.HoverProcRow {
 					nameCol = th.ValueDefaultARGB
 				}
 				drawTextLuminance(canvasPx, maskPx, int(w), int(h), maskDC, rowFont, FormatProcDisplayName(e.Name, e.Count),
@@ -1402,6 +1483,39 @@ func renderPopupPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePer
 
 				barRC := Rect{Left: rowRC.Left + textInsetX, Top: barTop, Right: rowRC.Right - textInsetX, Bottom: barBot}
 				drawProgressBar(canvasPx, int(w), int(h), barRC, frac, trackCol, withAlpha(valCol, barFillAlpha))
+			}
+		}
+
+		// Sleek 3px rounded scrollbar when list exceeds visible rows.
+		if hasScroll {
+			sbW := s(3)
+			if sbW < 2 {
+				sbW = 2
+			}
+			sbTrack := Rect{
+				Left:   lay.listRC.Right - sbW,
+				Top:    lay.listRC.Top + s(1),
+				Right:  lay.listRC.Right,
+				Bottom: lay.listRC.Bottom - s(2),
+			}
+			trackH := sbTrack.Bottom - sbTrack.Top
+			if trackH > 6 {
+				drawRoundedPill(canvasPx, int(w), int(h), sbTrack, float64(sbW)*0.5, withAlpha(th.TrackBgARGB, 0x1A), 0)
+				thumbH := int32(math.Round(float64(trackH) * float64(popupVisibleRows) / float64(totalRows)))
+				minThumb := s(16)
+				if thumbH < minThumb {
+					thumbH = minThumb
+				}
+				if thumbH > trackH {
+					thumbH = trackH
+				}
+				maxOff := totalRows - popupVisibleRows
+				thumbTop := sbTrack.Top
+				if maxOff > 0 {
+					thumbTop += int32(math.Round(float64(trackH-thumbH) * float64(startIdx) / float64(maxOff)))
+				}
+				sbThumb := Rect{Left: sbTrack.Left, Top: thumbTop, Right: sbTrack.Right, Bottom: thumbTop + thumbH}
+				drawRoundedPill(canvasPx, int(w), int(h), sbThumb, float64(sbW)*0.5, withAlpha(th.MutedARGB, 0x8C), 0)
 			}
 		}
 	}

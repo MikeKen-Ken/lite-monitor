@@ -8,8 +8,8 @@ import (
 )
 
 const (
-	baseWidth  = 148
-	baseHeight = 162
+	baseWidth  = 118
+	baseHeight = 128
 
 	biRGB       = 0
 	dibRGBCols  = 0
@@ -96,9 +96,33 @@ func effectiveScale(dpi uint32, scalePercent int) float64 {
 	return (float64(dpi) / 96.0) * (float64(NormalizeScalePercent(scalePercent)) / 100.0)
 }
 
-func scaledSize(dpi uint32, scalePercent int) (int32, int32) {
+// effectiveFontScale keeps text crisp when the card shrinks (sub-linear curve)
+// and applies the user's independent font_scale_percent multiplier.
+func effectiveFontScale(dpi uint32, scalePercent, fontScalePercent int) float64 {
+	if dpi == 0 {
+		dpi = 96
+	}
+	sp := float64(NormalizeScalePercent(scalePercent)) / 100.0
+	fp := float64(NormalizeFontScalePercent(fontScalePercent)) / 100.0
+	return (float64(dpi) / 96.0) * math.Pow(sp, 0.55) * fp
+}
+
+func scaledSize(dpi uint32, scalePercent, fontScalePercent int) (int32, int32) {
 	scale := effectiveScale(dpi, scalePercent)
-	return int32(math.Round(baseWidth * scale)), int32(math.Round(baseHeight * scale))
+	f := float64(NormalizeFontScalePercent(fontScalePercent)) / 100.0
+	wMul := 1.0
+	hMul := 1.0
+	if f > 1.0 {
+		wMul = 1.0 + (f-1.0)*0.58
+		hMul = 1.0 + (f-1.0)*0.36
+	}
+	// Keep minimal breathing room when card is shrunk below 85% so labels never collide with speeds.
+	sp := float64(NormalizeScalePercent(scalePercent)) / 100.0
+	if sp < 0.85 {
+		wMul *= 1.0 + (0.85-sp)*0.85
+		hMul *= 1.0 + (0.85-sp)*0.35
+	}
+	return int32(math.Round(baseWidth * scale * wMul)), int32(math.Round(baseHeight * scale * hMul))
 }
 
 func roundedRectSDF(px, py, hw, hh, r float64) float64 {
@@ -708,20 +732,38 @@ func computeMainCardLayout(w, h int32, dpi uint32, scalePercent int) mainCardMet
 	if scale <= 0 {
 		scale = 1.0
 	}
-	pillPadX := int32(math.Round(6.0 * scale))
-	textLeft := int32(math.Round(13.0 * scale))
-	textRight := w - int32(math.Round(12.0*scale))
-	padTop := int32(math.Round(8.0 * scale))
-	padBot := int32(math.Round(8.0 * scale))
-	divGap := int32(math.Round(8.0 * scale))
+	pillPadX := int32(math.Round(3.5 * scale))
+	if pillPadX < 2 {
+		pillPadX = 2
+	}
+	textLeft := int32(math.Round(9.5 * scale))
+	if textLeft < 7 {
+		textLeft = 7
+	}
+	textRight := w - int32(math.Round(7.0*scale))
+	if textRight > w-5 {
+		textRight = w - 5
+	}
+	padTop := int32(math.Round(5.0 * scale))
+	if padTop < 3 {
+		padTop = 3
+	}
+	padBot := int32(math.Round(5.0 * scale))
+	if padBot < 3 {
+		padBot = 3
+	}
+	divGap := int32(math.Round(5.0 * scale))
+	if divGap < 3 {
+		divGap = 3
+	}
 
 	usable := float64(h - padTop - padBot - divGap)
 	if usable < 5 {
 		usable = 5
 	}
-	// Usage rows (0..2) carry micro progress bars (30u each); network rows (3..4) are 24u each.
-	const usageWeight = 30.0 / 138.0
-	const netWeight = 24.0 / 138.0
+	// Usage rows (0..2) carry micro progress bars (26u each); network rows (3..4) are 21u each.
+	const usageWeight = 26.0 / 120.0
+	const netWeight = 21.0 / 120.0
 	usageH := usable * usageWeight
 	netH := usable * netWeight
 
@@ -868,7 +910,8 @@ func drawTextLuminance(dst, mask []byte, w, h int, maskDC, font uintptr, text st
 			if lum == 0 {
 				continue
 			}
-			cov := (float64(lum) / 255.0) * sa
+			// Perceptual gamma boost sharpens thin strokes on compact antialiased text.
+			cov := math.Pow(float64(lum)/255.0, 0.80) * sa
 			premulOver(dst[off:off+4], sr, sg, sb, cov)
 		}
 	}
@@ -881,7 +924,7 @@ type usageRowSpec struct {
 
 // renderMainCardPixels renders the complete floating widget card directly into canvasPx
 // using maskDC/maskPx for antialiased luminance text compositing.
-func renderMainCardPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePercent int, th Theme, m Metrics, hoverRow, activeRow int, maskDC uintptr) {
+func renderMainCardPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePercent, fontScalePercent int, th Theme, m Metrics, hoverRow, activeRow int, maskDC uintptr) {
 	if w <= 0 || h <= 0 || len(canvasPx) < int(w)*int(h)*4 {
 		return
 	}
@@ -889,12 +932,25 @@ func renderMainCardPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scale
 	if scale <= 0 {
 		scale = 1.0
 	}
+	fScale := effectiveFontScale(dpi, scalePercent, fontScalePercent)
+	if fScale <= 0 {
+		fScale = scale
+	}
 
-	drawGlassCard(canvasPx, int(w), int(h), 10.0*scale, math.Max(1.0, 1.0*scale), th)
+	drawGlassCard(canvasPx, int(w), int(h), 9.0*scale, math.Max(1.0, 1.0*scale), th)
 
-	labelPx := int32(math.Round(12.5 * scale))
-	valuePx := int32(math.Round(13.0 * scale))
-	speedPx := int32(math.Round(12.5 * scale))
+	labelPx := int32(math.Round(11.8 * fScale))
+	if labelPx < 10 {
+		labelPx = 10
+	}
+	valuePx := int32(math.Round(12.2 * fScale))
+	if valuePx < 10 {
+		valuePx = 10
+	}
+	speedPx := int32(math.Round(11.5 * fScale))
+	if speedPx < 10 {
+		speedPx = 10
+	}
 
 	labelFont := makeFont(labelPx, fwSemiBold, "Microsoft YaHei UI")
 	if labelFont == 0 {
@@ -932,12 +988,12 @@ func renderMainCardPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scale
 		pillInsetY = 1
 	}
 	pillRadius := 6.0 * scale
-	accentW := int32(math.Round(2.5 * scale))
+	accentW := int32(math.Round(2.0 * scale))
 	if accentW < 2 {
 		accentW = 2
 	}
-	accentInsetX := int32(math.Round(1.5 * scale))
-	accentInsetY := int32(math.Round(5.5 * scale))
+	accentInsetX := int32(1)
+	accentInsetY := int32(math.Round(5.0 * scale))
 
 	drawRowBackground := func(rowIdx int, rowRC Rect) {
 		pillRC := Rect{
@@ -968,13 +1024,22 @@ func renderMainCardPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scale
 		}
 	}
 
-	barH := int32(math.Round(2.8 * scale))
+	barH := int32(math.Round(2.2 * scale))
 	if barH < 2 {
 		barH = 2
 	}
-	barBotPad := int32(math.Round(4.0 * scale))
-	textTopPad := int32(math.Round(2.0 * scale))
-	textBarGap := int32(math.Round(2.0 * scale))
+	barBotPad := int32(math.Round(2.5 * scale))
+	if barBotPad < 2 {
+		barBotPad = 2
+	}
+	textTopPad := int32(math.Round(1.0 * scale))
+	if textTopPad < 1 {
+		textTopPad = 1
+	}
+	textBarGap := int32(math.Round(1.0 * scale))
+	if textBarGap < 1 {
+		textBarGap = 1
+	}
 
 	usageRows := [3]usageRowSpec{
 		{label: "CPU", pct: m.CPU},
@@ -994,9 +1059,9 @@ func renderMainCardPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scale
 			textBot = rowRC.Bottom - barH - 1
 		}
 
-		labelRight := lay.textLeft + int32(math.Round(48.0*scale))
+		labelRight := lay.textLeft + int32(math.Round(36.0*fScale))
 		lrc := Rect{Left: lay.textLeft, Top: textTop, Right: labelRight, Bottom: textBot}
-		vrc := Rect{Left: labelRight - int32(math.Round(8.0*scale)), Top: textTop, Right: lay.textRight, Bottom: textBot}
+		vrc := Rect{Left: labelRight - int32(math.Round(4.0*scale)), Top: textTop, Right: lay.textRight, Bottom: textBot}
 
 		valCol := th.PercentColor(spec.pct)
 		drawTextLuminance(canvasPx, maskPx, int(w), int(h), maskDC, labelFont, spec.label, lrc, dtLeft|dtVCenter|dtSingleLn, th.LabelARGB)
@@ -1023,10 +1088,10 @@ func renderMainCardPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scale
 		{label: "下载", bps: m.DownBps, up: false, arrow: th.DownloadARGB},
 	}
 
-	arrowSize := 8.5 * scale
+	arrowSize := 7.0 * scale
 	arrowCX := float64(lay.textLeft) + 3.5*scale
-	netLabelLeft := lay.textLeft + int32(math.Round(11.0*scale))
-	netLabelRight := netLabelLeft + int32(math.Round(34.0*scale))
+	netLabelLeft := lay.textLeft + int32(math.Round(9.0*scale))
+	netLabelRight := netLabelLeft + int32(math.Round(29.0*fScale))
 
 	for i, spec := range netSpecs {
 		rowIdx := 3 + i
@@ -1037,15 +1102,15 @@ func renderMainCardPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scale
 		drawMicroArrow(canvasPx, int(w), int(h), arrowCX, arrowCY, arrowSize, spec.up, spec.arrow)
 
 		lrc := Rect{Left: netLabelLeft, Top: rowRC.Top, Right: netLabelRight, Bottom: rowRC.Bottom}
-		speedShiftY := int32(math.Round(0.8 * scale))
-		vrc := Rect{Left: netLabelRight - int32(math.Round(4.0*scale)), Top: rowRC.Top - speedShiftY, Right: lay.textRight, Bottom: rowRC.Bottom - speedShiftY}
+		speedShiftY := int32(math.Round(0.6 * scale))
+		vrc := Rect{Left: netLabelRight - int32(math.Round(2.0*scale)), Top: rowRC.Top - speedShiftY, Right: lay.textRight, Bottom: rowRC.Bottom - speedShiftY}
 
 		drawTextLuminance(canvasPx, maskPx, int(w), int(h), maskDC, labelFont, spec.label, lrc, dtLeft|dtVCenter|dtSingleLn, th.LabelARGB)
 		drawTextLuminance(canvasPx, maskPx, int(w), int(h), maskDC, speedFont, FormatSpeed(spec.bps), vrc, dtRight|dtVCenter|dtSingleLn, th.ValueDefaultARGB)
 	}
 }
 
-func renderWindow(hwnd uintptr, w, h int32, dpi uint32, scalePercent int, themeID string, m Metrics, opacity uint8, hoverRow, activeRow int) error {
+func renderWindow(hwnd uintptr, w, h int32, dpi uint32, scalePercent, fontScalePercent int, themeID string, m Metrics, opacity uint8, hoverRow, activeRow int) error {
 	screenDC, _, _ := procGetDC.Call(0)
 	if screenDC == 0 {
 		return fmt.Errorf("GetDC failed")
@@ -1076,7 +1141,7 @@ func renderWindow(hwnd uintptr, w, h int32, dpi uint32, scalePercent int, themeI
 	_, _, _ = procSetTextColor.Call(maskDC, 0x00FFFFFF)
 
 	th := GetTheme(themeID)
-	renderMainCardPixels(canvasPx, maskPx, w, h, dpi, scalePercent, th, m, hoverRow, activeRow, maskDC)
+	renderMainCardPixels(canvasPx, maskPx, w, h, dpi, scalePercent, fontScalePercent, th, m, hoverRow, activeRow, maskDC)
 
 	srcPt := point{X: 0, Y: 0}
 	sz := sizeStruct{CX: w, CY: h}

@@ -311,7 +311,7 @@ func (a *App) repaint() {
 	a.mu.Lock()
 	m := a.metrics
 	a.mu.Unlock()
-	_ = renderWindow(a.hwnd, a.winW, a.winH, a.dpi, a.cfg.ScalePercent, a.cfg.Theme, m, a.cfg.Opacity, a.hoverRow, a.activeRow())
+	_ = renderWindow(a.hwnd, a.winW, a.winH, a.dpi, a.cfg.ScalePercent, a.cfg.FontScalePercent, a.cfg.Theme, m, a.cfg.Opacity, a.hoverRow, a.activeRow())
 	if a.tray != nil {
 		tip := fmt.Sprintf("LiteMonitor v%s | CPU %s | GPU %s | 内存 %s",
 			AppVersion, FormatPercent(m.CPU), FormatPercent(m.GPU), FormatPercent(m.Mem))
@@ -345,12 +345,11 @@ func (a *App) applyOpacity(opacity uint8) {
 	_ = SaveConfig(a.cfg)
 }
 
-func (a *App) applyScale(percent int) {
-	a.cfg.ScalePercent = NormalizeScalePercent(percent)
+func (a *App) resizeAndSync() {
 	var rc Rect
 	_, _, _ = procGetWindowRect.Call(a.hwnd, uintptr(unsafe.Pointer(&rc)))
 	work := getWindowWorkArea(a.hwnd)
-	newW, newH := scaledSize(a.dpi, a.cfg.ScalePercent)
+	newW, newH := scaledSize(a.dpi, a.cfg.ScalePercent, a.cfg.FontScalePercent)
 	nx, ny := ResizeAnchor(rc, newW, newH, work, a.cfg.SnapToEdge, snapDistancePx)
 	a.winW, a.winH = newW, newH
 	a.cfg.X = nx
@@ -366,6 +365,16 @@ func (a *App) applyScale(percent int) {
 	a.repaint()
 	a.repaintPopupIfOpen()
 	_ = SaveConfig(a.cfg)
+}
+
+func (a *App) applyScale(percent int) {
+	a.cfg.ScalePercent = NormalizeScalePercent(percent)
+	a.resizeAndSync()
+}
+
+func (a *App) applyFontScale(percent int) {
+	a.cfg.FontScalePercent = NormalizeFontScalePercent(percent)
+	a.resizeAndSync()
 }
 
 func (a *App) handleCommand(cmd uint32) {
@@ -394,6 +403,8 @@ func (a *App) handleCommand(cmd uint32) {
 		a.applyOpacity(166)
 	case cmdOpacity50:
 		a.applyOpacity(128)
+	case cmdScale70:
+		a.applyScale(70)
 	case cmdScale80:
 		a.applyScale(80)
 	case cmdScale90:
@@ -406,6 +417,16 @@ func (a *App) handleCommand(cmd uint32) {
 		a.applyScale(130)
 	case cmdScale150:
 		a.applyScale(150)
+	case cmdFontScale85:
+		a.applyFontScale(85)
+	case cmdFontScale100:
+		a.applyFontScale(100)
+	case cmdFontScale110:
+		a.applyFontScale(110)
+	case cmdFontScale120:
+		a.applyFontScale(120)
+	case cmdFontScale135:
+		a.applyFontScale(135)
 	case cmdThemeObsidian:
 		a.applyTheme(ThemeObsidian)
 	case cmdThemeSlate:
@@ -741,7 +762,7 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		newDPI := uint32(wParam & 0xFFFF)
 		if newDPI > 0 {
 			a.dpi = newDPI
-			a.winW, a.winH = scaledSize(newDPI, a.cfg.ScalePercent)
+			a.winW, a.winH = scaledSize(newDPI, a.cfg.ScalePercent, a.cfg.FontScalePercent)
 		}
 		if lParam != 0 {
 			var suggested Rect
@@ -807,7 +828,7 @@ func runApp() error {
 	sampler := NewSampler()
 
 	dpi := getSystemDPI()
-	winW, winH := scaledSize(dpi, cfg.ScalePercent)
+	winW, winH := scaledSize(dpi, cfg.ScalePercent, cfg.FontScalePercent)
 
 	cursor, _, _ := procLoadCursorW.Call(0, idcArrow)
 	handCursor, _, _ := procLoadCursorW.Call(0, idcHand)
@@ -879,7 +900,7 @@ func runApp() error {
 	}
 	app.hwnd = hwnd
 	app.dpi = getWindowDPI(hwnd)
-	app.winW, app.winH = scaledSize(app.dpi, app.cfg.ScalePercent)
+	app.winW, app.winH = scaledSize(app.dpi, app.cfg.ScalePercent, app.cfg.FontScalePercent)
 
 	app.tray = NewTrayManager(hwnd)
 	app.tray.Add("LiteMonitor")

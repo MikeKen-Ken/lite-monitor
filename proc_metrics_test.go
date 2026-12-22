@@ -60,7 +60,7 @@ func TestFormatProcMemAndName(t *testing.T) {
 }
 
 func TestHitTestRowAndPopupPlacement(t *testing.T) {
-	w, h := scaledSize(96, 100)
+	w, h := scaledSize(96, 100, 100)
 	_ = w
 	if r := HitTestRow(20, h, 96, 100); r != 0 {
 		t.Errorf("row 0 got %d", r)

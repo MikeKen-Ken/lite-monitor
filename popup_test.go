@@ -10,7 +10,7 @@ import (
 func TestPopupHitTestsAndPlacement(t *testing.T) {
 	dpi := uint32(96)
 	scalePct := 100
-	w, h := popupScaledSize(dpi, scalePct)
+	w, h := popupScaledSize(dpi, scalePct, 100)
 	if w != popupBaseWidth || h != popupBaseHeight {
 		t.Fatalf("popupScaledSize(96, 100) = (%d,%d), want (%d,%d)", w, h, popupBaseWidth, popupBaseHeight)
 	}
@@ -44,13 +44,22 @@ func TestPopupHitTestsAndPlacement(t *testing.T) {
 	}
 
 	// Process rows
-	for i := 0; i < popupLimit; i++ {
+	for i := 0; i < popupVisibleRows; i++ {
 		rc := lay.procRowRect(i)
 		rx := (rc.Left + rc.Right) / 2
 		ry := (rc.Top + rc.Bottom) / 2
-		if got := PopupProcRowHitTest(rx, ry, w, h, dpi, scalePct, popupLimit); got != i {
+		if got := PopupProcRowHitTest(rx, ry, w, h, dpi, scalePct, popupVisibleRows); got != i {
 			t.Fatalf("proc row %d hit = %d, want %d", i, got, i)
 		}
+	}
+	if got := clampScrollOffset(-3, 20, popupVisibleRows); got != 0 {
+		t.Fatalf("clampScrollOffset(-3) = %d, want 0", got)
+	}
+	if got := clampScrollOffset(50, 20, popupVisibleRows); got != 20-popupVisibleRows {
+		t.Fatalf("clampScrollOffset(50) = %d, want %d", got, 20-popupVisibleRows)
+	}
+	if got := clampScrollOffset(5, 8, popupVisibleRows); got != 0 {
+		t.Fatalf("clampScrollOffset(5, 8) = %d, want 0", got)
 	}
 	if got := PopupProcRowHitTest(w/2, lay.listRC.Top+5, w, h, dpi, scalePct, 0); got != -1 {
 		t.Fatalf("empty list proc row hit = %d, want -1", got)
@@ -78,7 +87,7 @@ func TestPopupHitTestsAndPlacement(t *testing.T) {
 	}
 
 	// Main card hit-test alignment with MainCardRowRect
-	mw, mh := scaledSize(dpi, scalePct)
+	mw, mh := scaledSize(dpi, scalePct, 100)
 	for row := 0; row < 5; row++ {
 		rc := MainCardRowRect(row, mw, mh, dpi, scalePct)
 		mx := (rc.Left + rc.Right) / 2
@@ -141,7 +150,7 @@ func TestRenderPopupVisuals(t *testing.T) {
 	defer procReleaseDC.Call(0, screenDC)
 
 	dpi := uint32(144)
-	w, h := popupScaledSize(dpi, 100)
+	w, h := popupScaledSize(dpi, 100, 100)
 
 	canvasDC, canvasBmp, canvasPx, err := createDIB(screenDC, w, h)
 	if err != nil {
@@ -215,10 +224,28 @@ func TestRenderPopupVisuals(t *testing.T) {
 		{Name: "explorer", Count: 1, UpBps: 0, DownBps: 0, HasSpeed: true},
 	}
 
+	scrollEntries := append([]ProcEntry(nil), procEntries...)
+	scrollEntries = append(scrollEntries,
+		ProcEntry{Name: "node", Count: 3, CPUPct: 0.5, GPUPct: 0, MemBytes: uint64(0.45 * float64(gb))},
+		ProcEntry{Name: "python", Count: 6, CPUPct: 0.4, GPUPct: 0, MemBytes: uint64(0.55 * float64(gb))},
+		ProcEntry{Name: "msedge", Count: 5, CPUPct: 0.3, GPUPct: 0, MemBytes: uint64(0.72 * float64(gb))},
+		ProcEntry{Name: "OneDrive", Count: 1, CPUPct: 0.2, GPUPct: 0, MemBytes: uint64(0.18 * float64(gb))},
+		ProcEntry{Name: "verge-mihomo", Count: 1, CPUPct: 0.2, GPUPct: 0, MemBytes: uint64(0.14 * float64(gb))},
+		ProcEntry{Name: "powershell", Count: 2, CPUPct: 0.1, GPUPct: 0, MemBytes: uint64(0.16 * float64(gb))},
+		ProcEntry{Name: "RuntimeBroker", Count: 4, CPUPct: 0.1, GPUPct: 0, MemBytes: uint64(0.09 * float64(gb))},
+		ProcEntry{Name: "SearchHost", Count: 1, CPUPct: 0.1, GPUPct: 0, MemBytes: uint64(0.22 * float64(gb))},
+	)
 	cases := []struct {
 		file string
 		st   PopupRenderState
 	}{
+		{
+			file: "popup_cpu_scroll.png",
+			st: PopupRenderState{
+				ThemeID: ThemeObsidian, Kind: DetailCPU, Metrics: metrics, History: hist,
+				Entries: scrollEntries, Primed: true, HoverProcRow: 2, ScrollOffset: 2,
+			},
+		},
 		{
 			file: "popup_cpu.png",
 			st: PopupRenderState{
@@ -266,6 +293,13 @@ func TestRenderPopupVisuals(t *testing.T) {
 			st: PopupRenderState{
 				ThemeID: ThemeLight, Kind: DetailNet, Metrics: metrics, History: hist,
 				NetEntries: netConnEntries, NetHasSpeed: false, Elevated: false, Primed: true,
+			},
+		},
+		{
+			file: "popup_cpu_font120.png",
+			st: PopupRenderState{
+				ThemeID: ThemeObsidian, FontScalePercent: 120, Kind: DetailCPU, Metrics: metrics, History: hist,
+				Entries: procEntries, Primed: true, HoverProcRow: 1,
 			},
 		},
 	}

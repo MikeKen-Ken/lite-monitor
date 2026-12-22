@@ -87,8 +87,9 @@ func TestConfigRoundTrip(t *testing.T) {
 		SnapToEdge:     true,
 		AlwaysOnTop:    true,
 		PollIntervalMs: 1000,
-		ScalePercent:   115,
-		Theme:          "slate",
+		ScalePercent:     115,
+		FontScalePercent: 120,
+		Theme:            "slate",
 	}
 	if err := SaveConfigTo(p, in); err != nil {
 		t.Fatalf("SaveConfigTo: %v", err)
@@ -113,20 +114,38 @@ func TestScaleAndResizeAnchor(t *testing.T) {
 		t.Fatalf("NormalizeScalePercent(300) = %d, want 200", got)
 	}
 
-	w150, h150 := scaledSize(96, 150)
-	if w150 != 222 || h150 != 243 {
-		t.Fatalf("scaledSize(96, 150) = (%d,%d), want (222,243)", w150, h150)
+	if got := NormalizeFontScalePercent(0); got != 100 {
+		t.Fatalf("NormalizeFontScalePercent(0) = %d, want 100", got)
+	}
+	if got := NormalizeFontScalePercent(50); got != 80 {
+		t.Fatalf("NormalizeFontScalePercent(50) = %d, want 80", got)
+	}
+	if got := NormalizeFontScalePercent(200); got != 145 {
+		t.Fatalf("NormalizeFontScalePercent(200) = %d, want 145", got)
+	}
+
+	w100, h100 := scaledSize(96, 100, 100)
+	if w100 != baseWidth || h100 != baseHeight {
+		t.Fatalf("scaledSize(96, 100, 100) = (%d,%d), want (%d,%d)", w100, h100, baseWidth, baseHeight)
+	}
+	w150, h150 := scaledSize(96, 150, 100)
+	if w150 != 177 || h150 != 192 {
+		t.Fatalf("scaledSize(96, 150, 100) = (%d,%d), want (177,192)", w150, h150)
+	}
+	wBigFont, hBigFont := scaledSize(96, 80, 120)
+	w80, h80 := scaledSize(96, 80, 100)
+	if wBigFont <= w80 || hBigFont <= h80 {
+		t.Fatalf("expected font 120%% to slightly widen/grow compact card: (%d,%d) vs (%d,%d)", wBigFont, hBigFont, w80, h80)
 	}
 
 	work := Rect{Left: 48, Top: 0, Right: 1920, Bottom: 1080}
-	// Right-edge anchored window resized from 100% (138x146) to 80% and 130%.
-	old := Rect{Left: 1920 - 138, Top: 400, Right: 1920, Bottom: 546}
-	w80, h80 := scaledSize(96, 80)
+	// Right-edge anchored window resized from 100% to 80% and 130%.
+	old := Rect{Left: 1920 - baseWidth, Top: 400, Right: 1920, Bottom: 400 + baseHeight}
 	nx, ny := ResizeAnchor(old, w80, h80, work, true, 16)
 	if nx+w80 != 1920 || ny != 400 {
 		t.Fatalf("resize 80%% right-anchor = (%d,%d) right=%d, want right=1920 top=400", nx, ny, nx+w80)
 	}
-	w130, h130 := scaledSize(96, 130)
+	w130, h130 := scaledSize(96, 130, 100)
 	nx, ny = ResizeAnchor(old, w130, h130, work, true, 16)
 	if nx+w130 != 1920 || ny != 400 {
 		t.Fatalf("resize 130%% right-anchor = (%d,%d) right=%d, want right=1920 top=400", nx, ny, nx+w130)
