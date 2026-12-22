@@ -1,0 +1,9 @@
+*.exe
+*.exe.old
+*.part
+*.tmp
+dist/
+.env
+.scratch/
+_qa_module/
+_qa_visual/
