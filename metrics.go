@@ -179,6 +179,8 @@ type Sampler struct {
 	nvmlGetCnt      *syscall.Proc
 	nvmlGetHdl      *syscall.Proc
 	nvmlGetUtil     *syscall.Proc
+	nvmlGetEncUtil  *syscall.Proc
+	nvmlGetDecUtil  *syscall.Proc
 	nvmlGetProcUtil *syscall.Proc
 	nvmlGetTemp     *syscall.Proc
 	nvmlGetMemInfo  *syscall.Proc
@@ -202,12 +204,25 @@ type Sampler struct {
 	pdhPrimed     bool
 	pdhBuf        []byte
 
+	cpuPDHReady   bool
+	cpuPDHDLL     *syscall.DLL
+	cpuPDHCollect *syscall.Proc
+	cpuPDHGetFmt  *syscall.Proc
+	cpuPDHClose   *syscall.Proc
+	cpuPDHQuery   uintptr
+	cpuPDHCounter uintptr
+	cpuPDHPrimed  bool
+
 	ActiveNICs int
+	CPUSource  string
 	GPUSource  string
 }
 
 func NewSampler() *Sampler {
-	s := &Sampler{GPUSource: "none"}
+	s := &Sampler{CPUSource: "getsystemtimes", GPUSource: "none"}
+	if s.initCPUPDH() {
+		s.CPUSource = "pdh-utility"
+	}
 	if s.initNVML() {
 		s.GPUSource = "nvml"
 	} else if s.initPDHGPU() {
@@ -282,6 +297,12 @@ func (s *Sampler) initNVML() bool {
 	s.nvmlGetCnt = cntProc
 	s.nvmlGetHdl = hdlProc
 	s.nvmlGetUtil = utilProc
+	if encProc, err := dll.FindProc("nvmlDeviceGetEncoderUtilization"); err == nil {
+		s.nvmlGetEncUtil = encProc
+	}
+	if decProc, err := dll.FindProc("nvmlDeviceGetDecoderUtilization"); err == nil {
+		s.nvmlGetDecUtil = decProc
+	}
 	if procUtil, err := dll.FindProc("nvmlDeviceGetProcessUtilization"); err == nil {
 		s.nvmlGetProcUtil = procUtil
 	}
@@ -329,6 +350,54 @@ func shortenGPUName(name string) string {
 		}
 	}
 	return s
+}
+
+func (s *Sampler) initCPUPDH() bool {
+	dll, err := syscall.LoadDLL("pdh.dll")
+	if err != nil {
+		return false
+	}
+	openP, err1 := dll.FindProc("PdhOpenQueryW")
+	addP, err2 := dll.FindProc("PdhAddEnglishCounterW")
+	colP, err3 := dll.FindProc("PdhCollectQueryData")
+	fmtP, err4 := dll.FindProc("PdhGetFormattedCounterValue")
+	clsP, err5 := dll.FindProc("PdhCloseQuery")
+	if err1 != nil || err2 != nil || err3 != nil || err4 != nil || err5 != nil {
+		_ = dll.Release()
+		return false
+	}
+
+	var query uintptr
+	r1, _, _ := openP.Call(0, 0, uintptr(unsafe.Pointer(&query)))
+	if r1 != 0 {
+		_ = dll.Release()
+		return false
+	}
+	pathPtr, err := syscall.UTF16PtrFromString(`\Processor Information(_Total)\% Processor Utility`)
+	if err != nil {
+		_, _, _ = clsP.Call(query)
+		_ = dll.Release()
+		return false
+	}
+	var counter uintptr
+	r1, _, _ = addP.Call(query, uintptr(unsafe.Pointer(pathPtr)), 0, uintptr(unsafe.Pointer(&counter)))
+	if r1 != 0 {
+		_, _, _ = clsP.Call(query)
+		_ = dll.Release()
+		return false
+	}
+
+	// Prime the rate counter once so the next sample produces a valid value.
+	r1, _, _ = colP.Call(query)
+	s.cpuPDHPrimed = (r1 == 0)
+	s.cpuPDHReady = true
+	s.cpuPDHDLL = dll
+	s.cpuPDHCollect = colP
+	s.cpuPDHGetFmt = fmtP
+	s.cpuPDHClose = clsP
+	s.cpuPDHQuery = query
+	s.cpuPDHCounter = counter
+	return true
 }
 
 func (s *Sampler) initPDHGPU() bool {
@@ -400,6 +469,20 @@ func (s *Sampler) Close() {
 		s.nvmlGetMemInfo = nil
 		s.nvmlGetName = nil
 		s.nvmlGetProcUtil = nil
+		s.nvmlGetEncUtil = nil
+		s.nvmlGetDecUtil = nil
+	}
+	if s.cpuPDHReady {
+		if s.cpuPDHClose != nil && s.cpuPDHQuery != 0 {
+			_, _, _ = s.cpuPDHClose.Call(s.cpuPDHQuery)
+		}
+		if s.cpuPDHDLL != nil {
+			_ = s.cpuPDHDLL.Release()
+		}
+		s.cpuPDHReady = false
+		s.cpuPDHQuery = 0
+		s.cpuPDHCounter = 0
+		s.cpuPDHPrimed = false
 	}
 	if s.pdhReady {
 		if s.pdhCloseQuery != nil && s.pdhQuery != 0 {
@@ -483,53 +566,82 @@ func (s *Sampler) History() HistorySnapshot {
 }
 
 func (s *Sampler) sampleCPU() int {
+	// Always keep GetSystemTimes warm as a lightweight fallback.
+	fallbackPct := 0
+	hasFallback := false
 	var idle, kernel, user fileTime
 	r1, _, _ := procGetSystemTimes.Call(
 		uintptr(unsafe.Pointer(&idle)),
 		uintptr(unsafe.Pointer(&kernel)),
 		uintptr(unsafe.Pointer(&user)),
 	)
-	if r1 == 0 {
-		return 0
+	if r1 != 0 {
+		i := idle.uint64()
+		k := kernel.uint64()
+		u := user.uint64()
+		if !s.hasPrevCPU {
+			s.hasPrevCPU = true
+			s.prevIdle, s.prevKernel, s.prevUser = i, k, u
+		} else {
+			var dIdle, dKernel, dUser uint64
+			if i >= s.prevIdle {
+				dIdle = i - s.prevIdle
+			}
+			if k >= s.prevKernel {
+				dKernel = k - s.prevKernel
+			}
+			if u >= s.prevUser {
+				dUser = u - s.prevUser
+			}
+			s.prevIdle, s.prevKernel, s.prevUser = i, k, u
+			total := dKernel + dUser
+			if total > 0 {
+				var busy uint64
+				if total > dIdle {
+					busy = total - dIdle
+				}
+				fallbackPct = int(math.Round(float64(busy) * 100.0 / float64(total)))
+				if fallbackPct < 0 {
+					fallbackPct = 0
+				} else if fallbackPct > 100 {
+					fallbackPct = 100
+				}
+				hasFallback = true
+			}
+		}
 	}
-	i := idle.uint64()
-	k := kernel.uint64()
-	u := user.uint64()
 
-	if !s.hasPrevCPU {
-		s.hasPrevCPU = true
-		s.prevIdle, s.prevKernel, s.prevUser = i, k, u
-		return 0
+	// Primary: Win11 Task Manager's % Processor Utility (includes Turbo Boost scaling).
+	if s.cpuPDHReady {
+		if rc, _, _ := s.cpuPDHCollect.Call(s.cpuPDHQuery); rc == 0 {
+			if !s.cpuPDHPrimed {
+				s.cpuPDHPrimed = true
+			} else {
+				var val pdhFmtCounterValue
+				rc2, _, _ := s.cpuPDHGetFmt.Call(
+					s.cpuPDHCounter,
+					pdhFmtDouble,
+					0,
+					uintptr(unsafe.Pointer(&val)),
+				)
+				if rc2 == 0 && (val.CStatus == pdhCstatusValid || val.CStatus == pdhCstatusNewData) {
+					pct := int(math.Round(val.Value))
+					if pct < 0 {
+						return 0
+					}
+					if pct > 100 {
+						return 100
+					}
+					return pct
+				}
+			}
+		}
 	}
 
-	var dIdle, dKernel, dUser uint64
-	if i >= s.prevIdle {
-		dIdle = i - s.prevIdle
+	if hasFallback {
+		return fallbackPct
 	}
-	if k >= s.prevKernel {
-		dKernel = k - s.prevKernel
-	}
-	if u >= s.prevUser {
-		dUser = u - s.prevUser
-	}
-	s.prevIdle, s.prevKernel, s.prevUser = i, k, u
-
-	total := dKernel + dUser
-	if total == 0 {
-		return 0
-	}
-	var busy uint64
-	if total > dIdle {
-		busy = total - dIdle
-	}
-	pct := int(math.Round(float64(busy) * 100.0 / float64(total)))
-	if pct < 0 {
-		return 0
-	}
-	if pct > 100 {
-		return 100
-	}
-	return pct
+	return 0
 }
 
 func sampleMemory() (pct int, usedBytes, totalBytes uint64) {
@@ -560,6 +672,18 @@ func (s *Sampler) sampleGPU() (pct, tempC int, vramUsed, vramTotal uint64, gpuNa
 			r1, _, _ := s.nvmlGetUtil.Call(h, uintptr(unsafe.Pointer(&util)))
 			if r1 == 0 {
 				v := int(util.GPU)
+				if s.nvmlGetEncUtil != nil {
+					var encUtil, period uint32
+					if er, _, _ := s.nvmlGetEncUtil.Call(h, uintptr(unsafe.Pointer(&encUtil)), uintptr(unsafe.Pointer(&period))); er == 0 && int(encUtil) > v {
+						v = int(encUtil)
+					}
+				}
+				if s.nvmlGetDecUtil != nil {
+					var decUtil, period uint32
+					if dr, _, _ := s.nvmlGetDecUtil.Call(h, uintptr(unsafe.Pointer(&decUtil)), uintptr(unsafe.Pointer(&period))); dr == 0 && int(decUtil) > v {
+						v = int(decUtil)
+					}
+				}
 				if v > 100 {
 					v = 100
 				}

@@ -2,9 +2,12 @@
 
 轻量级 Windows 原生悬浮系统监控小工具，使用 **纯 Go + 原生 Win32** 编写，零第三方依赖、无 WebView2 / Electron 内核，单文件即可运行。
 
-## v0.4.0 核心特性
+## v0.4.1 核心特性
 
-- **5 项实时指标 + 精致玻璃卡片**：`CPU` / `GPU`（优先直读 `nvml.dll`，支持温度、显存与型号简称，不可用时自动回退 Windows PDH）/ `内存` / `上传` / `下载`（`GetIfTable2` 64 位物理网卡计数，过滤回环与 NDIS 过滤驱动避免重复统计）
+- **5 项实时指标 + 对齐 Win11 任务管理器口径**：
+  - `CPU`：优先使用 PDH `\Processor Information(_Total)\% Processor Utility`（与 Win11 任务管理器同源，包含睿频倍率；不可用时自动回退 `GetSystemTimes`）
+  - `GPU`：优先直读 `nvml.dll` 取核心 `SM` 与编解码器 `NVENC`/`NVDEC` 最大值（与任务管理器多引擎口径一致，支持温度、显存与型号简称；不可用时自动回退 Windows PDH）
+  - `内存` / `上传` / `下载`（`GetIfTable2` 64 位物理网卡计数，过滤回环与虚拟 TUN 隧道避免代理流量重复统计）
   - 顶部 1px 高光边缘、垂直渐变玻璃底板、细微进度条、矢量 `↑`/`↓` 箭头与发丝分割线
   - 悬停行柔和胶囊高亮 + 手型光标，激活行左侧高亮指示条
 - **4 套精选主题**（托盘右键 → `主题` 即时切换，主卡与详情弹窗同步刷新）：
@@ -41,7 +44,7 @@
 ```powershell
 go vet ./...
 go test -v ./...
-go build -ldflags="-H=windowsgui -s -w -X main.AppVersion=0.4.0" -o LiteMonitor.exe .
+go build -ldflags="-H=windowsgui -s -w -X main.AppVersion=0.4.1" -o LiteMonitor.exe .
 ```
 
 ## License

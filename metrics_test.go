@@ -159,7 +159,10 @@ func TestSamplerSmokeLive(t *testing.T) {
 	_ = s.Sample()
 	time.Sleep(350 * time.Millisecond)
 	m := s.Sample()
-	t.Logf("gpuSource=%s activeNICs=%d metrics=%+v", s.GPUSource, s.ActiveNICs, m)
+	t.Logf("cpuSource=%s gpuSource=%s activeNICs=%d metrics=%+v", s.CPUSource, s.GPUSource, s.ActiveNICs, m)
+	if os.Getenv("CI") == "" && s.CPUSource != "pdh-utility" {
+		t.Fatalf("expected cpuSource=pdh-utility on Windows 11 host, got %q", s.CPUSource)
+	}
 
 	if m.Mem <= 0 || m.Mem > 100 {
 		t.Fatalf("unexpected memory usage: %d", m.Mem)
