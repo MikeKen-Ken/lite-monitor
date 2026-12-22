@@ -115,12 +115,14 @@ type App struct {
 	cfg            Config
 	sampler        *Sampler
 	tray           *TrayManager
+	popup          *DetailPopup
 	dpi            uint32
 	winW           int32
 	winH           int32
 	taskbarCreated uint32
 
 	dragging    bool
+	dragMoved   bool
 	dragStartPt point
 	dragWinPos  point
 
@@ -207,6 +209,13 @@ func openTaskManager() {
 	op, _ := syscall.UTF16PtrFromString("open")
 	exe, _ := syscall.UTF16PtrFromString("taskmgr.exe")
 	_, _, _ = procShellExecuteW.Call(0, uintptr(unsafe.Pointer(op)), uintptr(unsafe.Pointer(exe)), 0, 0, swShowNormal)
+}
+
+func openResourceMonitor() {
+	op, _ := syscall.UTF16PtrFromString("open")
+	exe, _ := syscall.UTF16PtrFromString("perfmon.exe")
+	args, _ := syscall.UTF16PtrFromString("/res")
+	_, _, _ = procShellExecuteW.Call(0, uintptr(unsafe.Pointer(op)), uintptr(unsafe.Pointer(exe)), uintptr(unsafe.Pointer(args)), 0, swShowNormal)
 }
 
 func (a *App) defaultPosition() (int32, int32) {
@@ -525,49 +534,85 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 
 	case wmLButtonDown:
-		if a.cfg.Locked {
-			return 0
-		}
 		var pt point
 		_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 		var rc Rect
 		_, _, _ = procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
 		a.dragging = true
+		a.dragMoved = false
 		a.dragStartPt = pt
 		a.dragWinPos = point{X: rc.Left, Y: rc.Top}
 		_, _, _ = procSetCapture.Call(hwnd)
 		return 0
 
 	case wmMouseMove:
-		if !a.dragging {
+		if !a.dragging || a.cfg.Locked {
 			return 0
 		}
 		var pt point
 		_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
-		nx := a.dragWinPos.X + (pt.X - a.dragStartPt.X)
-		ny := a.dragWinPos.Y + (pt.Y - a.dragStartPt.Y)
-		_, _, _ = procSetWindowPos.Call(
-			hwnd, 0,
-			uintptr(nx), uintptr(ny), 0, 0,
-			swpNoSize|swpNoZOrder|swpNoActivate,
-		)
+		dx := pt.X - a.dragStartPt.X
+		dy := pt.Y - a.dragStartPt.Y
+		if !a.dragMoved && (absInt32(dx) >= 4 || absInt32(dy) >= 4) {
+			a.dragMoved = true
+			if a.popup != nil {
+				a.popup.Close()
+			}
+		}
+		if a.dragMoved {
+			nx := a.dragWinPos.X + dx
+			ny := a.dragWinPos.Y + dy
+			_, _, _ = procSetWindowPos.Call(
+				hwnd, 0,
+				uintptr(nx), uintptr(ny), 0, 0,
+				swpNoSize|swpNoZOrder|swpNoActivate,
+			)
+		}
 		return 0
 
 	case wmLButtonUp:
 		if !a.dragging {
 			return 0
 		}
+		wasDrag := a.dragMoved
 		a.dragging = false
+		a.dragMoved = false
 		_, _, _ = procReleaseCapture.Call()
-		var rc Rect
-		_, _, _ = procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
-		work := getWindowWorkArea(hwnd)
-		x, y := SnapAndClamp(rc.Left, rc.Top, a.winW, a.winH, work, a.cfg.SnapToEdge, snapDistancePx)
-		a.moveWindow(x, y)
-		_ = SaveConfig(a.cfg)
+		if wasDrag {
+			var rc Rect
+			_, _, _ = procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
+			work := getWindowWorkArea(hwnd)
+			x, y := SnapAndClamp(rc.Left, rc.Top, a.winW, a.winH, work, a.cfg.SnapToEdge, snapDistancePx)
+			a.moveWindow(x, y)
+			_ = SaveConfig(a.cfg)
+			return 0
+		}
+		clientY := int32(int16((lParam >> 16) & 0xFFFF))
+		switch HitTestRow(clientY, a.winH, a.dpi, a.cfg.ScalePercent) {
+		case 0:
+			if a.popup != nil {
+				a.popup.OpenOrToggle(DetailCPU)
+			}
+		case 1:
+			if a.popup != nil {
+				a.popup.OpenOrToggle(DetailGPU)
+			}
+		case 2:
+			if a.popup != nil {
+				a.popup.OpenOrToggle(DetailMem)
+			}
+		case 3, 4:
+			if a.popup != nil {
+				a.popup.Close()
+			}
+			openResourceMonitor()
+		}
 		return 0
 
 	case wmLButtonDblClk:
+		if a.popup != nil {
+			a.popup.Close()
+		}
 		openTaskManager()
 		return 0
 
@@ -607,6 +652,10 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 
 	case wmDestroy:
+		if a.popup != nil {
+			a.popup.Destroy()
+			a.popup = nil
+		}
 		if a.stopCh != nil {
 			close(a.stopCh)
 			a.wg.Wait()
@@ -713,6 +762,7 @@ func runApp() error {
 
 	app.tray = NewTrayManager(hwnd)
 	app.tray.Add("LiteMonitor")
+	app.popup = NewDetailPopup(app, sampler)
 
 	app.repaint()
 	_, _, _ = procShowWindow.Call(hwnd, swShowNoActivate)

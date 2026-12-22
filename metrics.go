@@ -145,10 +145,11 @@ type Sampler struct {
 	nvmlDLL     *syscall.DLL
 	nvmlInit    *syscall.Proc
 	nvmlShut    *syscall.Proc
-	nvmlGetCnt  *syscall.Proc
-	nvmlGetHdl  *syscall.Proc
-	nvmlGetUtil *syscall.Proc
-	nvmlHandles []uintptr
+	nvmlGetCnt      *syscall.Proc
+	nvmlGetHdl      *syscall.Proc
+	nvmlGetUtil     *syscall.Proc
+	nvmlGetProcUtil *syscall.Proc
+	nvmlHandles     []uintptr
 
 	pdhReady      bool
 	pdhDLL        *syscall.DLL
@@ -242,6 +243,9 @@ func (s *Sampler) initNVML() bool {
 	s.nvmlGetCnt = cntProc
 	s.nvmlGetHdl = hdlProc
 	s.nvmlGetUtil = utilProc
+	if procUtil, err := dll.FindProc("nvmlDeviceGetProcessUtilization"); err == nil {
+		s.nvmlGetProcUtil = procUtil
+	}
 	s.nvmlHandles = handles
 	return true
 }

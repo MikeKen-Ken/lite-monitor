@@ -7,7 +7,10 @@
 - **5 项实时指标**：`CPU` / `GPU`（优先直读 `nvml.dll`，不可用时自动回退 Windows PDH）/ `内存` / `上传` / `下载`（`GetIfTable2` 64 位物理网卡计数，过滤回环与 NDIS 过滤驱动避免重复统计）
 - **阈值变色**：`<70%` 绿色、`70%–84%` 橙色、`>=85%` 红色
 - **极简轻量渲染**：纯 Go SDF 抗锯齿圆角卡片 + Win32 灰度 Alpha 字体合成（避免 Layered Window 上的 ClearType 镂空问题）
-- **便捷交互**：左键拖动、松手自动贴边吸附并记忆位置（配置存 `%APPDATA%\LiteMonitor\config.json`）、双击打开任务管理器
+- **便捷交互**：
+  - 单击 `CPU` / `GPU` / `内存` 行，在悬浮窗旁弹出 Top 8 占用进程卡片（同名多进程自动合并汇总，如 `Antigravity (8)`；平时关闭零开销，点击外部 / `ESC` / `×` / 再次点击即可收起）
+  - 单击 `上传` / `下载` 行，一键打开系统资源监视器（`perfmon /res`，无需管理员权限）
+  - 左键拖动、松手自动贴边吸附并记忆位置（配置存 `%APPDATA%\LiteMonitor\config.json`）、双击打开任务管理器
 - **系统托盘与右键菜单**：
   - 总在最前 / 锁定位置 / 鼠标穿透 / 贴边吸附
   - 透明度预设（100% / 90% / 80% / 65% / 50%）
@@ -34,7 +37,7 @@
 ```powershell
 go vet ./...
 go test -v ./...
-go build -ldflags="-H=windowsgui -s -w -X main.AppVersion=0.1.1" -o LiteMonitor.exe .
+go build -ldflags="-H=windowsgui -s -w -X main.AppVersion=0.2.0" -o LiteMonitor.exe .
 ```
 
 ## License
