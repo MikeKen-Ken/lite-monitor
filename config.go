@@ -22,9 +22,10 @@ type Config struct {
 	ClickThrough   bool  `json:"click_through"`
 	SnapToEdge     bool  `json:"snap_to_edge"`
 	AlwaysOnTop     bool  `json:"always_on_top"`
-	PollIntervalMs  int   `json:"poll_interval_ms"`
-	ScalePercent    int   `json:"scale_percent"`
-	LastUpdateCheck int64 `json:"last_update_check,omitempty"`
+	PollIntervalMs  int    `json:"poll_interval_ms"`
+	ScalePercent    int    `json:"scale_percent"`
+	Theme           string `json:"theme"`
+	LastUpdateCheck int64  `json:"last_update_check,omitempty"`
 }
 
 func DefaultConfig() Config {
@@ -34,6 +35,7 @@ func DefaultConfig() Config {
 		AlwaysOnTop:    true,
 		PollIntervalMs: 1000,
 		ScalePercent:   100,
+		Theme:          "obsidian",
 	}
 }
 
@@ -86,6 +88,7 @@ func LoadConfigFrom(path string) (Config, error) {
 		cfg.PollIntervalMs = 1000
 	}
 	cfg.ScalePercent = NormalizeScalePercent(cfg.ScalePercent)
+	cfg.Theme = NormalizeThemeID(cfg.Theme)
 	return cfg, nil
 }
 

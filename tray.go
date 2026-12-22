@@ -42,7 +42,11 @@ const (
 	cmdScale115     = 1033
 	cmdScale130     = 1034
 	cmdScale150     = 1035
-	cmdTaskMgr      = 1020
+	cmdThemeObsidian = 1040
+	cmdThemeSlate    = 1041
+	cmdThemeMidnight = 1042
+	cmdThemeLight    = 1043
+	cmdTaskMgr       = 1020
 	cmdResetPos     = 1021
 	cmdAutoStart    = 1022
 	cmdCheckUpdate  = 1023
@@ -270,6 +274,16 @@ func (t *TrayManager) ShowMenu(hwnd uintptr, cfg Config, pendingUpdateTag string
 		}
 	}
 
+	themeSub, _, _ := procCreatePopupMenu.Call()
+	if themeSub != 0 {
+		defer procDestroyMenu.Call(themeSub)
+		curTheme := NormalizeThemeID(cfg.Theme)
+		appendMenuItem(themeSub, checkedFlag(curTheme == "obsidian"), cmdThemeObsidian, "深邃玻璃（默认）")
+		appendMenuItem(themeSub, checkedFlag(curTheme == "slate"), cmdThemeSlate, "经典灰卡")
+		appendMenuItem(themeSub, checkedFlag(curTheme == "midnight"), cmdThemeMidnight, "极夜纯黑")
+		appendMenuItem(themeSub, checkedFlag(curTheme == "light"), cmdThemeLight, "浅色磨砂")
+	}
+
 	appendMenuItem(menu, checkedFlag(cfg.AlwaysOnTop), cmdAlwaysOnTop, "总在最前")
 	appendMenuItem(menu, checkedFlag(cfg.Locked), cmdLocked, "锁定位置")
 	appendMenuItem(menu, checkedFlag(cfg.ClickThrough), cmdClickThrough, "鼠标穿透")
@@ -279,6 +293,9 @@ func (t *TrayManager) ShowMenu(hwnd uintptr, cfg Config, pendingUpdateTag string
 	}
 	if scaleSub != 0 {
 		appendMenuItem(menu, mfPopup, scaleSub, "大小")
+	}
+	if themeSub != 0 {
+		appendMenuItem(menu, mfPopup, themeSub, "主题")
 	}
 	appendMenuItem(menu, mfSeparator, 0, "")
 	appendMenuItem(menu, mfString, cmdTaskMgr, "打开任务管理器")

@@ -8,8 +8,8 @@ import (
 )
 
 const (
-	baseWidth  = 138
-	baseHeight = 146
+	baseWidth  = 148
+	baseHeight = 162
 
 	biRGB       = 0
 	dibRGBCols  = 0
@@ -20,7 +20,10 @@ const (
 	dtVCenter   = 0x00000004
 	dtLeft      = 0x00000000
 	dtRight     = 0x00000002
+	dtCenter    = 0x00000001
 	dtNoPrefix  = 0x00000800
+	fwRegular   = 400
+	fwMedium    = 500
 	fwSemiBold  = 600
 	fwBold      = 700
 	defaultChar = 1
@@ -80,10 +83,10 @@ var (
 	procSetBkMode          = modGdi32.NewProc("SetBkMode")
 	procSetTextColor       = modGdi32.NewProc("SetTextColor")
 
-	procGetDC                = modUser32.NewProc("GetDC")
-	procReleaseDC            = modUser32.NewProc("ReleaseDC")
-	procDrawTextW            = modUser32.NewProc("DrawTextW")
-	procUpdateLayeredWindow  = modUser32.NewProc("UpdateLayeredWindow")
+	procGetDC               = modUser32.NewProc("GetDC")
+	procReleaseDC           = modUser32.NewProc("ReleaseDC")
+	procDrawTextW           = modUser32.NewProc("DrawTextW")
+	procUpdateLayeredWindow = modUser32.NewProc("UpdateLayeredWindow")
 )
 
 func effectiveScale(dpi uint32, scalePercent int) float64 {
@@ -99,6 +102,13 @@ func scaledSize(dpi uint32, scalePercent int) (int32, int32) {
 }
 
 func roundedRectSDF(px, py, hw, hh, r float64) float64 {
+	if r < 0 {
+		r = 0
+	}
+	maxR := math.Min(hw, hh)
+	if r > maxR {
+		r = maxR
+	}
 	qx := math.Abs(px) - (hw - r)
 	qy := math.Abs(py) - (hh - r)
 	ox := math.Max(qx, 0)
@@ -116,10 +126,35 @@ func clamp01(v float64) float64 {
 	return v
 }
 
+func lerp(a, b, t float64) float64 {
+	return a + (b-a)*t
+}
+
+func distToSegment(px, py, x0, y0, x1, y1 float64) float64 {
+	dx := x1 - x0
+	dy := y1 - y0
+	lenSq := dx*dx + dy*dy
+	if lenSq <= 1e-12 {
+		return math.Hypot(px-x0, py-y0)
+	}
+	t := ((px-x0)*dx + (py-y0)*dy) / lenSq
+	if t < 0 {
+		t = 0
+	} else if t > 1 {
+		t = 1
+	}
+	cx := x0 + t*dx
+	cy := y0 + t*dy
+	return math.Hypot(px-cx, py-cy)
+}
+
 // premulOver composites a straight-alpha ARGB source over a premultiplied BGRA destination pixel.
 func premulOver(dst []byte, sr, sg, sb, sa float64) {
 	if sa <= 0 {
 		return
+	}
+	if sa > 1 {
+		sa = 1
 	}
 	inv := 1.0 - sa
 	b := sb*sa + float64(dst[0])*inv
@@ -152,25 +187,47 @@ func argbComponents(c uint32) (r, g, b, a float64) {
 	return
 }
 
-// drawCardBackground renders an anti-aliased rounded rectangle with a crisp border
-// directly onto a top-down 32-bit premultiplied BGRA pixel buffer.
-func drawCardBackground(pixels []byte, w, h int, radius, borderW float64, fillARGB, borderARGB uint32) {
-	fr, fg, fb, fa := argbComponents(fillARGB)
-	br, bg, bb, ba := argbComponents(borderARGB)
+// drawGlassCard renders an anti-aliased rounded glass card with vertical gradient,
+// crisp outer border, and a 1px top inner specular highlight clipped inside the rounded corners.
+func drawGlassCard(pixels []byte, w, h int, radius, borderW float64, th Theme) {
+	if w <= 0 || h <= 0 || len(pixels) < w*h*4 {
+		return
+	}
+	tr, tg, tb, ta := argbComponents(th.BgTopARGB)
+	br, bg, bb, ba := argbComponents(th.BgBotARGB)
+	er, eg, eb, ea := argbComponents(th.BorderARGB)
+	hr, hg, hb, ha := argbComponents(th.InnerHighlightARGB)
 
 	cx := float64(w) * 0.5
 	cy := float64(h) * 0.5
 	hw := cx - 0.5
 	hh := cy - 0.5
+	if borderW < 0 {
+		borderW = 0
+	}
+	innerHW := math.Max(0, hw-borderW)
+	innerHH := math.Max(0, hh-borderW)
+	innerR := math.Max(0, radius-borderW)
+	sheenThick := math.Max(1.0, borderW*0.95)
+
+	invH := 1.0
+	if h > 1 {
+		invH = 1.0 / float64(h-1)
+	}
 
 	for y := 0; y < h; y++ {
+		t := float64(y) * invH
+		fr := lerp(tr, br, t)
+		fg := lerp(tg, bg, t)
+		fb := lerp(tb, bb, t)
+		fa := lerp(ta, ba, t)
+
 		py := (float64(y) + 0.5) - cy
 		rowOff := y * w * 4
 		for x := 0; x < w; x++ {
 			px := (float64(x) + 0.5) - cx
 			d := roundedRectSDF(px, py, hw, hh, radius)
 
-			// Outer anti-aliased coverage of the entire card.
 			outerCov := clamp01(0.5 - d)
 			off := rowOff + x*4
 			if outerCov <= 0 {
@@ -181,19 +238,525 @@ func drawCardBackground(pixels []byte, w, h int, radius, borderW float64, fillAR
 				continue
 			}
 
-			// Border occupies [-borderW, 0] inside the outer edge.
 			innerCov := clamp01(0.5 - (d + borderW))
 
-			// Fill inside, border on rim.
 			dst := pixels[off : off+4]
 			dst[0], dst[1], dst[2], dst[3] = 0, 0, 0, 0
 			premulOver(dst, fr, fg, fb, fa*outerCov)
+
+			// Delicate 1px top inner specular highlight clipped inside rounded corners.
+			if ha > 0 && innerCov > 0 && py < 0 {
+				dShift := roundedRectSDF(px, py-sheenThick, innerHW, innerHH, innerR)
+				sheenCov := innerCov * clamp01(0.5+dShift)
+				if sheenCov > 0 {
+					// Gently taper highlight toward the vertical mid-section.
+					vertFade := clamp01((-py) / math.Max(1.0, hh*0.35))
+					premulOver(dst, hr, hg, hb, ha*sheenCov*vertFade)
+				}
+			}
+
 			borderCov := outerCov - innerCov
-			if borderCov > 0 {
-				premulOver(dst, br, bg, bb, ba*borderCov)
+			if borderCov > 0 && ea > 0 {
+				premulOver(dst, er, eg, eb, ea*borderCov)
 			}
 		}
 	}
+}
+
+// drawCardBackground renders an anti-aliased rounded rectangle with a crisp border
+// directly onto a top-down 32-bit premultiplied BGRA pixel buffer.
+func drawCardBackground(pixels []byte, w, h int, radius, borderW float64, fillARGB, borderARGB uint32) {
+	drawGlassCard(pixels, w, h, radius, borderW, Theme{
+		BgTopARGB:  fillARGB,
+		BgBotARGB:  fillARGB,
+		BorderARGB: borderARGB,
+	})
+}
+
+// drawRoundedPill draws an anti-aliased rounded pill inside rc over pixels.
+func drawRoundedPill(pixels []byte, w, h int, rc Rect, radius float64, fillARGB, borderARGB uint32) {
+	if w <= 0 || h <= 0 || len(pixels) < w*h*4 {
+		return
+	}
+	rw := float64(rc.Right - rc.Left)
+	rh := float64(rc.Bottom - rc.Top)
+	if rw <= 0 || rh <= 0 {
+		return
+	}
+
+	fr, fg, fb, fa := argbComponents(fillARGB)
+	br, bg, bb, ba := argbComponents(borderARGB)
+	if fa <= 0 && ba <= 0 {
+		return
+	}
+
+	cx := float64(rc.Left) + rw*0.5
+	cy := float64(rc.Top) + rh*0.5
+	hw := rw * 0.5
+	hh := rh * 0.5
+	if radius > math.Min(hw, hh) {
+		radius = math.Min(hw, hh)
+	}
+	if radius < 0 {
+		radius = 0
+	}
+
+	x0 := int(rc.Left) - 1
+	y0 := int(rc.Top) - 1
+	x1 := int(rc.Right) + 1
+	y1 := int(rc.Bottom) + 1
+	if x0 < 0 {
+		x0 = 0
+	}
+	if y0 < 0 {
+		y0 = 0
+	}
+	if x1 > w {
+		x1 = w
+	}
+	if y1 > h {
+		y1 = h
+	}
+
+	const borderW = 1.0
+	for y := y0; y < y1; y++ {
+		py := (float64(y) + 0.5) - cy
+		rowOff := y * w * 4
+		for x := x0; x < x1; x++ {
+			px := (float64(x) + 0.5) - cx
+			d := roundedRectSDF(px, py, hw, hh, radius)
+			outerCov := clamp01(0.5 - d)
+			if outerCov <= 0 {
+				continue
+			}
+			off := rowOff + x*4
+			dst := pixels[off : off+4]
+			if fa > 0 {
+				premulOver(dst, fr, fg, fb, fa*outerCov)
+			}
+			if ba > 0 {
+				innerCov := clamp01(0.5 - (d + borderW))
+				borderCov := outerCov - innerCov
+				if borderCov > 0 {
+					premulOver(dst, br, bg, bb, ba*borderCov)
+				}
+			}
+		}
+	}
+}
+
+// drawProgressBar draws an anti-aliased pill-shaped slim progress bar.
+func drawProgressBar(pixels []byte, w, h int, rc Rect, frac float64, trackARGB, fillARGB uint32) {
+	if w <= 0 || h <= 0 || len(pixels) < w*h*4 {
+		return
+	}
+	rw := float64(rc.Right - rc.Left)
+	rh := float64(rc.Bottom - rc.Top)
+	if rw <= 0 || rh <= 0 {
+		return
+	}
+	radius := rh * 0.5
+	drawRoundedPill(pixels, w, h, rc, radius, trackARGB, 0)
+
+	frac = clamp01(frac)
+	if frac <= 0 {
+		return
+	}
+	fr, fg, fb, fa := argbComponents(fillARGB)
+	if fa <= 0 {
+		return
+	}
+
+	fillW := frac * rw
+	if fillW < math.Min(rw, rh) {
+		fillW = math.Min(rw, rh)
+	}
+
+	trackCX := float64(rc.Left) + rw*0.5
+	trackCY := float64(rc.Top) + rh*0.5
+	trackHW := rw * 0.5
+	trackHH := rh * 0.5
+
+	fillCX := float64(rc.Left) + fillW*0.5
+	fillHW := fillW * 0.5
+	fillR := math.Min(radius, fillHW)
+
+	x0 := int(rc.Left) - 1
+	y0 := int(rc.Top) - 1
+	x1 := int(math.Ceil(float64(rc.Left)+fillW)) + 1
+	y1 := int(rc.Bottom) + 1
+	if x0 < 0 {
+		x0 = 0
+	}
+	if y0 < 0 {
+		y0 = 0
+	}
+	if x1 > w {
+		x1 = w
+	}
+	if y1 > h {
+		y1 = h
+	}
+
+	for y := y0; y < y1; y++ {
+		py := (float64(y) + 0.5) - trackCY
+		rowOff := y * w * 4
+		for x := x0; x < x1; x++ {
+			pxTrack := (float64(x) + 0.5) - trackCX
+			trackCov := clamp01(0.5 - roundedRectSDF(pxTrack, py, trackHW, trackHH, radius))
+			if trackCov <= 0 {
+				continue
+			}
+			pxFill := (float64(x) + 0.5) - fillCX
+			fillCov := clamp01(0.5 - roundedRectSDF(pxFill, py, fillHW, trackHH, fillR))
+			cov := trackCov * fillCov
+			if cov > 0 {
+				off := rowOff + x*4
+				premulOver(pixels[off:off+4], fr, fg, fb, fa*cov)
+			}
+		}
+	}
+}
+
+// drawSparkline renders an anti-aliased polyline with a soft vertical area gradient fill
+// beneath the curve. Safe to call multiple times on the same rc (e.g. Upload + Download).
+func drawSparkline(pixels []byte, w, h int, rc Rect, series []float64, maxVal float64, lineARGB uint32, fillAlpha float64) {
+	if w <= 0 || h <= 0 || len(pixels) < w*h*4 || len(series) == 0 {
+		return
+	}
+	rw := float64(rc.Right - rc.Left)
+	rh := float64(rc.Bottom - rc.Top)
+	if rw < 2 || rh < 2 {
+		return
+	}
+
+	lr, lg, lb, la := argbComponents(lineARGB)
+	if la <= 0 {
+		return
+	}
+
+	if maxVal <= 0 {
+		for _, v := range series {
+			if v > maxVal {
+				maxVal = v
+			}
+		}
+		if maxVal <= 0 {
+			maxVal = 1.0
+		}
+	}
+
+	// Build screen-space points with subtle inner margins so peaks/baseline/dot never clip.
+	padTop := math.Min(2.0, rh*0.12)
+	padBot := math.Min(1.5, rh*0.10)
+	padRight := math.Min(2.0, rw*0.04)
+	plotLeft := float64(rc.Left) + 0.5
+	plotRight := float64(rc.Right) - 0.5 - padRight
+	plotTop := float64(rc.Top) + padTop
+	plotBot := float64(rc.Bottom) - padBot
+	if plotRight <= plotLeft {
+		plotRight = float64(rc.Right) - 0.5
+	}
+	if plotBot <= plotTop {
+		plotBot = float64(rc.Bottom) - 0.5
+	}
+	plotW := plotRight - plotLeft
+	plotH := plotBot - plotTop
+
+	n := len(series)
+	var ptsX, ptsY []float64
+	if n == 1 {
+		v := clamp01(series[0] / maxVal)
+		y := plotBot - v*plotH
+		ptsX = []float64{plotLeft, plotRight}
+		ptsY = []float64{y, y}
+		n = 2
+	} else {
+		ptsX = make([]float64, n)
+		ptsY = make([]float64, n)
+		stepX := plotW / float64(n-1)
+		for i, raw := range series {
+			v := clamp01(raw / maxVal)
+			ptsX[i] = plotLeft + float64(i)*stepX
+			ptsY[i] = plotBot - v*plotH
+		}
+	}
+
+	x0 := int(rc.Left)
+	y0 := int(rc.Top)
+	x1 := int(rc.Right)
+	y1 := int(rc.Bottom)
+	if x0 < 0 {
+		x0 = 0
+	}
+	if y0 < 0 {
+		y0 = 0
+	}
+	if x1 > w {
+		x1 = w
+	}
+	if y1 > h {
+		y1 = h
+	}
+	if x0 >= x1 || y0 >= y1 {
+		return
+	}
+
+	stepX := plotW / float64(n-1)
+	halfStroke := 0.78 // ~1.56px crisp anti-aliased stroke
+	if rh >= 56 {
+		halfStroke = 0.90
+	}
+	fillAlpha = clamp01(fillAlpha) * la
+
+	for x := x0; x < x1; x++ {
+		px := float64(x) + 0.5
+		// Determine curve Y and local segment range for O(1) distance queries.
+		var segIdx int
+		var curveY float64
+		if px <= ptsX[0] {
+			segIdx = 0
+			curveY = ptsY[0]
+		} else if px >= ptsX[n-1] {
+			segIdx = n - 2
+			curveY = ptsY[n-1]
+		} else {
+			fIdx := (px - plotLeft) / stepX
+			segIdx = int(fIdx)
+			if segIdx >= n-1 {
+				segIdx = n - 2
+			}
+			if segIdx < 0 {
+				segIdx = 0
+			}
+			t := fIdx - float64(segIdx)
+			curveY = lerp(ptsY[segIdx], ptsY[segIdx+1], t)
+		}
+
+		sStart := segIdx - 1
+		if sStart < 0 {
+			sStart = 0
+		}
+		sEnd := segIdx + 1
+		if sEnd > n-2 {
+			sEnd = n - 2
+		}
+
+		inSpan := px >= ptsX[0]-0.5 && px <= ptsX[n-1]+0.5
+		fillSpanH := math.Max(1.0, float64(rc.Bottom)-curveY)
+
+		for y := y0; y < y1; y++ {
+			py := float64(y) + 0.5
+			off := (y*w + x) * 4
+			dst := pixels[off : off+4]
+
+			// Soft vertical gradient fill below the curve.
+			if fillAlpha > 0 && inSpan && py >= curveY-0.5 {
+				edgeCov := clamp01(py - curveY + 0.5)
+				depthFrac := clamp01((py - curveY) / fillSpanH)
+				// Smooth quadratic fade toward baseline.
+				grad := (1.0 - depthFrac) * (1.0 - depthFrac*0.35)
+				a := fillAlpha * (0.04 + 0.96*grad) * edgeCov
+				if a > 0 {
+					premulOver(dst, lr, lg, lb, a)
+				}
+			}
+
+			// Anti-aliased polyline stroke via exact Euclidean segment distance.
+			minDist := math.MaxFloat64
+			for s := sStart; s <= sEnd; s++ {
+				d := distToSegment(px, py, ptsX[s], ptsY[s], ptsX[s+1], ptsY[s+1])
+				if d < minDist {
+					minDist = d
+				}
+			}
+			strokeCov := clamp01((halfStroke + 0.5) - minDist)
+			if strokeCov > 0 {
+				premulOver(dst, lr, lg, lb, la*strokeCov)
+			}
+		}
+	}
+
+	// Crisp live terminal indicator dot on the rightmost sample point.
+	endX := ptsX[n-1]
+	endY := ptsY[n-1]
+	dotR := 1.75
+	dx0 := int(math.Floor(endX - dotR - 1))
+	dx1 := int(math.Ceil(endX + dotR + 1))
+	dy0 := int(math.Floor(endY - dotR - 1))
+	dy1 := int(math.Ceil(endY + dotR + 1))
+	if dx0 < x0 {
+		dx0 = x0
+	}
+	if dy0 < y0 {
+		dy0 = y0
+	}
+	if dx1 > x1 {
+		dx1 = x1
+	}
+	if dy1 > y1 {
+		dy1 = y1
+	}
+	for y := dy0; y < dy1; y++ {
+		py := float64(y) + 0.5
+		rowOff := y * w * 4
+		for x := dx0; x < dx1; x++ {
+			px := float64(x) + 0.5
+			d := math.Hypot(px-endX, py-endY)
+			cov := clamp01((dotR + 0.5) - d)
+			if cov > 0 {
+				premulOver(pixels[rowOff+x*4:rowOff+x*4+4], lr, lg, lb, la*cov)
+			}
+		}
+	}
+}
+
+// drawHLine draws a 1px horizontal line composited with premulOver across [x0, x1) at row y.
+func drawHLine(pixels []byte, w, h int, x0, x1, y int, argb uint32) {
+	if w <= 0 || h <= 0 || len(pixels) < w*h*4 || y < 0 || y >= h {
+		return
+	}
+	r, g, b, a := argbComponents(argb)
+	if a <= 0 {
+		return
+	}
+	if x0 < 0 {
+		x0 = 0
+	}
+	if x1 > w {
+		x1 = w
+	}
+	rowOff := y * w * 4
+	for x := x0; x < x1; x++ {
+		off := rowOff + x*4
+		premulOver(pixels[off:off+4], r, g, b, a)
+	}
+}
+
+// drawMicroArrow draws a crisp anti-aliased vector up (↑) or down (↓) arrow centered at (cx, cy).
+func drawMicroArrow(pixels []byte, w, h int, cx, cy, size float64, up bool, argb uint32) {
+	if w <= 0 || h <= 0 || len(pixels) < w*h*4 || size <= 1 {
+		return
+	}
+	r, g, b, a := argbComponents(argb)
+	if a <= 0 {
+		return
+	}
+
+	halfH := size * 0.44
+	wingW := size * 0.34
+	wingDrop := size * 0.34
+	halfStroke := math.Max(0.62, size*0.085)
+
+	var tipY, tailY, wingY float64
+	if up {
+		tipY = cy - halfH
+		tailY = cy + halfH
+		wingY = tipY + wingDrop
+	} else {
+		tipY = cy + halfH
+		tailY = cy - halfH
+		wingY = tipY - wingDrop
+	}
+
+	x0 := int(math.Floor(cx - wingW - halfStroke - 1))
+	x1 := int(math.Ceil(cx + wingW + halfStroke + 1))
+	y0 := int(math.Floor(cy - halfH - halfStroke - 1))
+	y1 := int(math.Ceil(cy + halfH + halfStroke + 1))
+	if x0 < 0 {
+		x0 = 0
+	}
+	if y0 < 0 {
+		y0 = 0
+	}
+	if x1 > w {
+		x1 = w
+	}
+	if y1 > h {
+		y1 = h
+	}
+
+	for y := y0; y < y1; y++ {
+		py := float64(y) + 0.5
+		rowOff := y * w * 4
+		for x := x0; x < x1; x++ {
+			px := float64(x) + 0.5
+			dStem := distToSegment(px, py, cx, tipY, cx, tailY)
+			dLeft := distToSegment(px, py, cx, tipY, cx-wingW, wingY)
+			dRight := distToSegment(px, py, cx, tipY, cx+wingW, wingY)
+			d := math.Min(dStem, math.Min(dLeft, dRight))
+			cov := clamp01((halfStroke + 0.5) - d)
+			if cov > 0 {
+				off := rowOff + x*4
+				premulOver(pixels[off:off+4], r, g, b, a*cov)
+			}
+		}
+	}
+}
+
+type mainCardMetricsLayout struct {
+	pillLeft  int32
+	pillRight int32
+	textLeft  int32
+	textRight int32
+	divY      int
+	rows      [5]Rect
+}
+
+func computeMainCardLayout(w, h int32, dpi uint32, scalePercent int) mainCardMetricsLayout {
+	scale := effectiveScale(dpi, scalePercent)
+	if scale <= 0 {
+		scale = 1.0
+	}
+	pillPadX := int32(math.Round(6.0 * scale))
+	textLeft := int32(math.Round(13.0 * scale))
+	textRight := w - int32(math.Round(12.0*scale))
+	padTop := int32(math.Round(8.0 * scale))
+	padBot := int32(math.Round(8.0 * scale))
+	divGap := int32(math.Round(8.0 * scale))
+
+	usable := float64(h - padTop - padBot - divGap)
+	if usable < 5 {
+		usable = 5
+	}
+	// Usage rows (0..2) carry micro progress bars (30u each); network rows (3..4) are 24u each.
+	const usageWeight = 30.0 / 138.0
+	const netWeight = 24.0 / 138.0
+	usageH := usable * usageWeight
+	netH := usable * netWeight
+
+	var lay mainCardMetricsLayout
+	lay.pillLeft = pillPadX
+	lay.pillRight = w - pillPadX
+	lay.textLeft = textLeft
+	lay.textRight = textRight
+
+	for i := 0; i < 3; i++ {
+		yt := padTop + int32(math.Round(float64(i)*usageH))
+		yb := padTop + int32(math.Round(float64(i+1)*usageH))
+		lay.rows[i] = Rect{Left: lay.pillLeft, Top: yt, Right: lay.pillRight, Bottom: yb}
+	}
+
+	usageEnd := lay.rows[2].Bottom
+	lay.divY = int(usageEnd) + int(divGap/2)
+	netTop := usageEnd + divGap
+
+	for i := 0; i < 2; i++ {
+		yt := netTop + int32(math.Round(float64(i)*netH))
+		yb := netTop + int32(math.Round(float64(i+1)*netH))
+		lay.rows[3+i] = Rect{Left: lay.pillLeft, Top: yt, Right: lay.pillRight, Bottom: yb}
+	}
+	return lay
+}
+
+// MainCardRowRect returns the exact hit-test and hover-pill rectangle for row 0..4
+// (0: CPU, 1: GPU, 2: Mem, 3: Upload, 4: Download) inside a main card of size (w, h).
+func MainCardRowRect(row int, w, h int32, dpi uint32, scalePercent int) Rect {
+	if row < 0 || row > 4 || w <= 0 || h <= 0 {
+		return Rect{}
+	}
+	lay := computeMainCardLayout(w, h, dpi, scalePercent)
+	return lay.rows[row]
 }
 
 func createDIB(screenDC uintptr, w, h int32) (memDC, hBmp uintptr, pixels []byte, err error) {
@@ -250,6 +813,27 @@ func makeFont(pxHeight int32, weight int32, face string) uintptr {
 // drawTextLuminance composites white antialiased text drawn on a black scratch DIB
 // into dst using luminance as alpha so layered-window alpha stays spotless.
 func drawTextLuminance(dst, mask []byte, w, h int, maskDC, font uintptr, text string, rc Rect, flags uint32, colorARGB uint32) {
+	if font == 0 || maskDC == 0 || w <= 0 || h <= 0 || len(dst) < w*h*4 || len(mask) < w*h*4 {
+		return
+	}
+	x0, x1 := int(rc.Left), int(rc.Right)
+	y0, y1 := int(rc.Top), int(rc.Bottom)
+	if x0 < 0 {
+		x0 = 0
+	}
+	if y0 < 0 {
+		y0 = 0
+	}
+	if x1 > w {
+		x1 = w
+	}
+	if y1 > h {
+		y1 = h
+	}
+	if x0 >= x1 || y0 >= y1 {
+		return
+	}
+
 	clear(mask)
 	oldFont, _, _ := procSelectObject.Call(maskDC, font)
 	defer procSelectObject.Call(maskDC, oldFont)
@@ -269,20 +853,6 @@ func drawTextLuminance(dst, mask []byte, w, h int, maskDC, font uintptr, text st
 	)
 
 	sr, sg, sb, sa := argbComponents(colorARGB)
-	x0, x1 := int(rc.Left), int(rc.Right)
-	y0, y1 := int(rc.Top), int(rc.Bottom)
-	if x0 < 0 {
-		x0 = 0
-	}
-	if y0 < 0 {
-		y0 = 0
-	}
-	if x1 > w {
-		x1 = w
-	}
-	if y1 > h {
-		y1 = h
-	}
 	for y := y0; y < y1; y++ {
 		rowOff := y * w * 4
 		for x := x0; x < x1; x++ {
@@ -304,13 +874,178 @@ func drawTextLuminance(dst, mask []byte, w, h int, maskDC, font uintptr, text st
 	}
 }
 
-type metricRow struct {
+type usageRowSpec struct {
 	label string
-	value string
-	color uint32
+	pct   int
 }
 
-func renderWindow(hwnd uintptr, w, h int32, dpi uint32, scalePercent int, m Metrics, opacity uint8) error {
+// renderMainCardPixels renders the complete floating widget card directly into canvasPx
+// using maskDC/maskPx for antialiased luminance text compositing.
+func renderMainCardPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePercent int, th Theme, m Metrics, hoverRow, activeRow int, maskDC uintptr) {
+	if w <= 0 || h <= 0 || len(canvasPx) < int(w)*int(h)*4 {
+		return
+	}
+	scale := effectiveScale(dpi, scalePercent)
+	if scale <= 0 {
+		scale = 1.0
+	}
+
+	drawGlassCard(canvasPx, int(w), int(h), 10.0*scale, math.Max(1.0, 1.0*scale), th)
+
+	labelPx := int32(math.Round(12.5 * scale))
+	valuePx := int32(math.Round(13.0 * scale))
+	speedPx := int32(math.Round(12.5 * scale))
+
+	labelFont := makeFont(labelPx, fwSemiBold, "Microsoft YaHei UI")
+	if labelFont == 0 {
+		labelFont = makeFont(labelPx, fwSemiBold, "Segoe UI")
+	}
+	defer func() {
+		if labelFont != 0 {
+			_, _, _ = procDeleteObject.Call(labelFont)
+		}
+	}()
+
+	valueFont := makeFont(valuePx, fwBold, "Segoe UI")
+	if valueFont == 0 {
+		valueFont = makeFont(valuePx, fwBold, "Microsoft YaHei UI")
+	}
+	defer func() {
+		if valueFont != 0 {
+			_, _, _ = procDeleteObject.Call(valueFont)
+		}
+	}()
+
+	speedFont := makeFont(speedPx, fwSemiBold, "Segoe UI")
+	if speedFont == 0 {
+		speedFont = makeFont(speedPx, fwSemiBold, "Microsoft YaHei UI")
+	}
+	defer func() {
+		if speedFont != 0 {
+			_, _, _ = procDeleteObject.Call(speedFont)
+		}
+	}()
+
+	lay := computeMainCardLayout(w, h, dpi, scalePercent)
+	pillInsetY := int32(math.Round(1.0 * scale))
+	if pillInsetY < 1 {
+		pillInsetY = 1
+	}
+	pillRadius := 6.0 * scale
+	accentW := int32(math.Round(2.5 * scale))
+	if accentW < 2 {
+		accentW = 2
+	}
+	accentInsetX := int32(math.Round(1.5 * scale))
+	accentInsetY := int32(math.Round(5.5 * scale))
+
+	drawRowBackground := func(rowIdx int, rowRC Rect) {
+		pillRC := Rect{
+			Left:   rowRC.Left,
+			Top:    rowRC.Top + pillInsetY,
+			Right:  rowRC.Right,
+			Bottom: rowRC.Bottom - pillInsetY,
+		}
+		isActive := rowIdx == activeRow
+		isHover := rowIdx == hoverRow
+		if isActive {
+			borderCol := (th.AccentARGB & 0x00FFFFFF) | 0x34000000
+			drawRoundedPill(canvasPx, int(w), int(h), pillRC, pillRadius, th.ActiveBgARGB, borderCol)
+			if isHover {
+				drawRoundedPill(canvasPx, int(w), int(h), pillRC, pillRadius, th.HoverBgARGB, 0)
+			}
+			accentRC := Rect{
+				Left:   pillRC.Left + accentInsetX,
+				Top:    pillRC.Top + accentInsetY,
+				Right:  pillRC.Left + accentInsetX + accentW,
+				Bottom: pillRC.Bottom - accentInsetY,
+			}
+			if accentRC.Bottom > accentRC.Top+2 {
+				drawRoundedPill(canvasPx, int(w), int(h), accentRC, float64(accentW)*0.5, th.AccentARGB, 0)
+			}
+		} else if isHover {
+			drawRoundedPill(canvasPx, int(w), int(h), pillRC, pillRadius, th.HoverBgARGB, 0)
+		}
+	}
+
+	barH := int32(math.Round(2.8 * scale))
+	if barH < 2 {
+		barH = 2
+	}
+	barBotPad := int32(math.Round(4.0 * scale))
+	textTopPad := int32(math.Round(2.0 * scale))
+	textBarGap := int32(math.Round(2.0 * scale))
+
+	usageRows := [3]usageRowSpec{
+		{label: "CPU", pct: m.CPU},
+		{label: "GPU", pct: m.GPU},
+		{label: "内存", pct: m.Mem},
+	}
+
+	for i, spec := range usageRows {
+		rowRC := lay.rows[i]
+		drawRowBackground(i, rowRC)
+
+		barBot := rowRC.Bottom - barBotPad
+		barTop := barBot - barH
+		textTop := rowRC.Top + textTopPad
+		textBot := barTop - textBarGap
+		if textBot <= textTop {
+			textBot = rowRC.Bottom - barH - 1
+		}
+
+		labelRight := lay.textLeft + int32(math.Round(48.0*scale))
+		lrc := Rect{Left: lay.textLeft, Top: textTop, Right: labelRight, Bottom: textBot}
+		vrc := Rect{Left: labelRight - int32(math.Round(8.0*scale)), Top: textTop, Right: lay.textRight, Bottom: textBot}
+
+		valCol := th.PercentColor(spec.pct)
+		drawTextLuminance(canvasPx, maskPx, int(w), int(h), maskDC, labelFont, spec.label, lrc, dtLeft|dtVCenter|dtSingleLn, th.LabelARGB)
+		drawTextLuminance(canvasPx, maskPx, int(w), int(h), maskDC, valueFont, FormatPercent(spec.pct), vrc, dtRight|dtVCenter|dtSingleLn, valCol)
+
+		var frac float64
+		if spec.pct > 0 {
+			frac = float64(spec.pct) / 100.0
+		}
+		barRC := Rect{Left: lay.textLeft, Top: barTop, Right: lay.textRight, Bottom: barBot}
+		drawProgressBar(canvasPx, int(w), int(h), barRC, frac, th.TrackBgARGB, valCol)
+	}
+
+	// Subtle hairline divider between usage metrics and network rows.
+	drawHLine(canvasPx, int(w), int(h), int(lay.textLeft), int(lay.textRight), lay.divY, th.DividerARGB)
+
+	netSpecs := [2]struct {
+		label string
+		bps   uint64
+		up    bool
+		arrow uint32
+	}{
+		{label: "上传", bps: m.UpBps, up: true, arrow: th.UploadARGB},
+		{label: "下载", bps: m.DownBps, up: false, arrow: th.DownloadARGB},
+	}
+
+	arrowSize := 8.5 * scale
+	arrowCX := float64(lay.textLeft) + 3.5*scale
+	netLabelLeft := lay.textLeft + int32(math.Round(11.0*scale))
+	netLabelRight := netLabelLeft + int32(math.Round(34.0*scale))
+
+	for i, spec := range netSpecs {
+		rowIdx := 3 + i
+		rowRC := lay.rows[rowIdx]
+		drawRowBackground(rowIdx, rowRC)
+
+		arrowCY := float64(rowRC.Top+rowRC.Bottom)*0.5 + 0.3*scale
+		drawMicroArrow(canvasPx, int(w), int(h), arrowCX, arrowCY, arrowSize, spec.up, spec.arrow)
+
+		lrc := Rect{Left: netLabelLeft, Top: rowRC.Top, Right: netLabelRight, Bottom: rowRC.Bottom}
+		speedShiftY := int32(math.Round(0.8 * scale))
+		vrc := Rect{Left: netLabelRight - int32(math.Round(4.0*scale)), Top: rowRC.Top - speedShiftY, Right: lay.textRight, Bottom: rowRC.Bottom - speedShiftY}
+
+		drawTextLuminance(canvasPx, maskPx, int(w), int(h), maskDC, labelFont, spec.label, lrc, dtLeft|dtVCenter|dtSingleLn, th.LabelARGB)
+		drawTextLuminance(canvasPx, maskPx, int(w), int(h), maskDC, speedFont, FormatSpeed(spec.bps), vrc, dtRight|dtVCenter|dtSingleLn, th.ValueDefaultARGB)
+	}
+}
+
+func renderWindow(hwnd uintptr, w, h int32, dpi uint32, scalePercent int, themeID string, m Metrics, opacity uint8, hoverRow, activeRow int) error {
 	screenDC, _, _ := procGetDC.Call(0)
 	if screenDC == 0 {
 		return fmt.Errorf("GetDC failed")
@@ -340,66 +1075,8 @@ func renderWindow(hwnd uintptr, w, h int32, dpi uint32, scalePercent int, m Metr
 	_, _, _ = procSetBkMode.Call(maskDC, transparent)
 	_, _, _ = procSetTextColor.Call(maskDC, 0x00FFFFFF)
 
-	scale := effectiveScale(dpi, scalePercent)
-	if scale <= 0 {
-		scale = 1.0
-	}
-
-	// Background closely matches the MangoDisk floating widget card.
-	drawCardBackground(
-		canvasPx,
-		int(w),
-		int(h),
-		8.0*scale,
-		1.2*scale,
-		0xE874787E,
-		0xF044484E,
-	)
-
-	labelPx := int32(math.Round(13.0 * scale))
-	valuePx := int32(math.Round(13.5 * scale))
-	labelFont := makeFont(labelPx, fwSemiBold, "Microsoft YaHei UI")
-	if labelFont == 0 {
-		labelFont = makeFont(labelPx, fwSemiBold, "Segoe UI")
-	}
-	defer func() {
-		if labelFont != 0 {
-			_, _, _ = procDeleteObject.Call(labelFont)
-		}
-	}()
-
-	valueFont := makeFont(valuePx, fwBold, "Microsoft YaHei UI")
-	if valueFont == 0 {
-		valueFont = makeFont(valuePx, fwBold, "Segoe UI")
-	}
-	defer func() {
-		if valueFont != 0 {
-			_, _, _ = procDeleteObject.Call(valueFont)
-		}
-	}()
-
-	rows := []metricRow{
-		{label: "CPU", value: FormatPercent(m.CPU), color: PercentColorARGB(m.CPU)},
-		{label: "GPU", value: FormatPercent(m.GPU), color: PercentColorARGB(m.GPU)},
-		{label: "内存", value: FormatPercent(m.Mem), color: PercentColorARGB(m.Mem)},
-		{label: "上传", value: FormatSpeed(m.UpBps), color: 0xFFFFFFFF},
-		{label: "下载", value: FormatSpeed(m.DownBps), color: 0xFFFFFFFF},
-	}
-
-	padX := int32(math.Round(11.0 * scale))
-	padY := int32(math.Round(9.0 * scale))
-	rowH := float64(h-padY*2) / float64(len(rows))
-	labelRight := padX + int32(math.Round(38.0*scale))
-
-	for i, row := range rows {
-		yTop := padY + int32(math.Round(float64(i)*rowH))
-		yBot := padY + int32(math.Round(float64(i+1)*rowH))
-		lrc := Rect{Left: padX, Top: yTop, Right: labelRight, Bottom: yBot}
-		vrc := Rect{Left: padX + int32(math.Round(28.0*scale)), Top: yTop, Right: w - padX, Bottom: yBot}
-
-		drawTextLuminance(canvasPx, maskPx, int(w), int(h), maskDC, labelFont, row.label, lrc, dtLeft|dtVCenter|dtSingleLn, 0xFFF2F4F7)
-		drawTextLuminance(canvasPx, maskPx, int(w), int(h), maskDC, valueFont, row.value, vrc, dtRight|dtVCenter|dtSingleLn, row.color)
-	}
+	th := GetTheme(themeID)
+	renderMainCardPixels(canvasPx, maskPx, w, h, dpi, scalePercent, th, m, hoverRow, activeRow, maskDC)
 
 	srcPt := point{X: 0, Y: 0}
 	sz := sizeStruct{CX: w, CY: h}

@@ -19,9 +19,13 @@ const (
 	wmLButtonDblClk  = 0x0203
 	wmRButtonUp      = 0x0205
 	wmMouseMove      = 0x0200
+	wmMouseLeave     = 0x02A3
+	wmSetCursor      = 0x0020
 	wmDPIChanged     = 0x02E0
 	wmMetricsUpdated = 0x8000 + 1 // WM_APP + 1
 	wmRequestExit    = 0x8000 + 2 // WM_APP + 2
+
+	tmeLeave = 0x00000002
 
 	wsPopup          = 0x80000000
 	wsExLayered      = 0x00080000
@@ -45,8 +49,16 @@ const (
 
 	monitorDefaultToPrimary = 1
 	idcArrow                = 32512
+	idcHand                 = 32649
 	snapDistancePx          = 16
 )
+
+type trackMouseEventStruct struct {
+	CbSize      uint32
+	DwFlags     uint32
+	HwndTrack   uintptr
+	DwHoverTime uint32
+}
 
 type wndClassExW struct {
 	CbSize        uint32
@@ -90,6 +102,8 @@ var (
 	procDispatchMessageW        = modUser32.NewProc("DispatchMessageW")
 	procPostQuitMessage         = modUser32.NewProc("PostQuitMessage")
 	procLoadCursorW             = modUser32.NewProc("LoadCursorW")
+	procSetCursor               = modUser32.NewProc("SetCursor")
+	procTrackMouseEvent         = modUser32.NewProc("TrackMouseEvent")
 	procSetWindowPos            = modUser32.NewProc("SetWindowPos")
 	procGetWindowRect           = modUser32.NewProc("GetWindowRect")
 	procGetWindowLongPtrW       = modUser32.NewProc("GetWindowLongPtrW")
@@ -121,10 +135,14 @@ type App struct {
 	winH           int32
 	taskbarCreated uint32
 
-	dragging    bool
-	dragMoved   bool
-	dragStartPt point
-	dragWinPos  point
+	dragging      bool
+	dragMoved     bool
+	dragStartPt   point
+	dragWinPos    point
+	hoverRow      int
+	trackingMouse bool
+	cursorArrow   uintptr
+	cursorHand    uintptr
 
 	mu               sync.Mutex
 	metrics          Metrics
@@ -155,11 +173,32 @@ func acquireSingleInstance() (uintptr, bool) {
 	if err != nil {
 		return 0, true
 	}
-	h, _, lastErr := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(namePtr)))
-	if errno, ok := lastErr.(syscall.Errno); ok && errno == 183 { // ERROR_ALREADY_EXISTS
-		return h, false
+	waitRelaunch := false
+	for _, arg := range os.Args[1:] {
+		if arg == "--relaunch" {
+			waitRelaunch = true
+			break
+		}
 	}
-	return h, true
+	attempts := 1
+	if waitRelaunch {
+		attempts = 50 // wait up to ~5s for previous non-elevated instance to exit
+	}
+	for i := 0; i < attempts; i++ {
+		h, _, lastErr := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(namePtr)))
+		if errno, ok := lastErr.(syscall.Errno); ok && errno == 183 { // ERROR_ALREADY_EXISTS
+			if h != 0 {
+				_ = syscall.CloseHandle(syscall.Handle(h))
+			}
+			if i+1 < attempts {
+				time.Sleep(100 * time.Millisecond)
+				continue
+			}
+			return 0, false
+		}
+		return h, true
+	}
+	return 0, false
 }
 
 func getPrimaryWorkArea() Rect {
@@ -261,11 +300,18 @@ func (a *App) moveWindow(x, y int32) {
 	)
 }
 
+func (a *App) activeRow() int {
+	if a.popup == nil || !a.popup.IsVisible() {
+		return -1
+	}
+	return detailKindToMainRow(a.popup.ActiveKind())
+}
+
 func (a *App) repaint() {
 	a.mu.Lock()
 	m := a.metrics
 	a.mu.Unlock()
-	_ = renderWindow(a.hwnd, a.winW, a.winH, a.dpi, a.cfg.ScalePercent, m, a.cfg.Opacity)
+	_ = renderWindow(a.hwnd, a.winW, a.winH, a.dpi, a.cfg.ScalePercent, a.cfg.Theme, m, a.cfg.Opacity, a.hoverRow, a.activeRow())
 	if a.tray != nil {
 		tip := fmt.Sprintf("LiteMonitor v%s | CPU %s | GPU %s | 内存 %s",
 			AppVersion, FormatPercent(m.CPU), FormatPercent(m.GPU), FormatPercent(m.Mem))
@@ -277,6 +323,26 @@ func (a *App) repaint() {
 		}
 		a.tray.UpdateTip(tip)
 	}
+}
+
+func (a *App) repaintPopupIfOpen() {
+	if a.popup != nil && a.popup.IsVisible() {
+		a.popup.repositionAndPaint()
+	}
+}
+
+func (a *App) applyTheme(themeID string) {
+	a.cfg.Theme = NormalizeThemeID(themeID)
+	a.repaint()
+	a.repaintPopupIfOpen()
+	_ = SaveConfig(a.cfg)
+}
+
+func (a *App) applyOpacity(opacity uint8) {
+	a.cfg.Opacity = opacity
+	a.repaint()
+	a.repaintPopupIfOpen()
+	_ = SaveConfig(a.cfg)
 }
 
 func (a *App) applyScale(percent int) {
@@ -298,6 +364,7 @@ func (a *App) applyScale(percent int) {
 		swpNoZOrder|swpNoActivate,
 	)
 	a.repaint()
+	a.repaintPopupIfOpen()
 	_ = SaveConfig(a.cfg)
 }
 
@@ -318,25 +385,15 @@ func (a *App) handleCommand(cmd uint32) {
 		a.cfg.SnapToEdge = !a.cfg.SnapToEdge
 		_ = SaveConfig(a.cfg)
 	case cmdOpacity100:
-		a.cfg.Opacity = 255
-		a.repaint()
-		_ = SaveConfig(a.cfg)
+		a.applyOpacity(255)
 	case cmdOpacity90:
-		a.cfg.Opacity = 230
-		a.repaint()
-		_ = SaveConfig(a.cfg)
+		a.applyOpacity(230)
 	case cmdOpacity80:
-		a.cfg.Opacity = 204
-		a.repaint()
-		_ = SaveConfig(a.cfg)
+		a.applyOpacity(204)
 	case cmdOpacity65:
-		a.cfg.Opacity = 166
-		a.repaint()
-		_ = SaveConfig(a.cfg)
+		a.applyOpacity(166)
 	case cmdOpacity50:
-		a.cfg.Opacity = 128
-		a.repaint()
-		_ = SaveConfig(a.cfg)
+		a.applyOpacity(128)
 	case cmdScale80:
 		a.applyScale(80)
 	case cmdScale90:
@@ -349,11 +406,20 @@ func (a *App) handleCommand(cmd uint32) {
 		a.applyScale(130)
 	case cmdScale150:
 		a.applyScale(150)
+	case cmdThemeObsidian:
+		a.applyTheme(ThemeObsidian)
+	case cmdThemeSlate:
+		a.applyTheme(ThemeSlate)
+	case cmdThemeMidnight:
+		a.applyTheme(ThemeMidnight)
+	case cmdThemeLight:
+		a.applyTheme(ThemeLight)
 	case cmdTaskMgr:
 		openTaskManager()
 	case cmdResetPos:
 		x, y := a.defaultPosition()
 		a.moveWindow(x, y)
+		a.repaintPopupIfOpen()
 		_ = SaveConfig(a.cfg)
 	case cmdCheckUpdate:
 		a.triggerUpdateCheck(false)
@@ -546,29 +612,77 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		return 0
 
 	case wmMouseMove:
-		if !a.dragging || a.cfg.Locked {
-			return 0
-		}
-		var pt point
-		_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
-		dx := pt.X - a.dragStartPt.X
-		dy := pt.Y - a.dragStartPt.Y
-		if !a.dragMoved && (absInt32(dx) >= 4 || absInt32(dy) >= 4) {
-			a.dragMoved = true
-			if a.popup != nil {
-				a.popup.Close()
+		if !a.trackingMouse {
+			tme := trackMouseEventStruct{
+				CbSize:    uint32(unsafe.Sizeof(trackMouseEventStruct{})),
+				DwFlags:   tmeLeave,
+				HwndTrack: hwnd,
+			}
+			r1, _, _ := procTrackMouseEvent.Call(uintptr(unsafe.Pointer(&tme)))
+			if r1 != 0 {
+				a.trackingMouse = true
 			}
 		}
-		if a.dragMoved {
-			nx := a.dragWinPos.X + dx
-			ny := a.dragWinPos.Y + dy
-			_, _, _ = procSetWindowPos.Call(
-				hwnd, 0,
-				uintptr(nx), uintptr(ny), 0, 0,
-				swpNoSize|swpNoZOrder|swpNoActivate,
-			)
+		if a.dragging {
+			if a.cfg.Locked {
+				return 0
+			}
+			var pt point
+			_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+			dx := pt.X - a.dragStartPt.X
+			dy := pt.Y - a.dragStartPt.Y
+			if !a.dragMoved && (absInt32(dx) >= 4 || absInt32(dy) >= 4) {
+				a.dragMoved = true
+				if a.hoverRow != -1 {
+					a.hoverRow = -1
+					a.repaint()
+				}
+				if a.popup != nil {
+					a.popup.Close()
+				}
+			}
+			if a.dragMoved {
+				nx := a.dragWinPos.X + dx
+				ny := a.dragWinPos.Y + dy
+				_, _, _ = procSetWindowPos.Call(
+					hwnd, 0,
+					uintptr(nx), uintptr(ny), 0, 0,
+					swpNoSize|swpNoZOrder|swpNoActivate,
+				)
+			}
+			return 0
+		}
+		clientX := int32(int16(lParam & 0xFFFF))
+		clientY := int32(int16((lParam >> 16) & 0xFFFF))
+		newHover := HitTestRowXY(clientX, clientY, a.winW, a.winH, a.dpi, a.cfg.ScalePercent)
+		if newHover != a.hoverRow {
+			a.hoverRow = newHover
+			a.repaint()
+		}
+		if newHover >= 0 && !a.cfg.ClickThrough {
+			_, _, _ = procSetCursor.Call(a.cursorHand)
+		} else {
+			_, _, _ = procSetCursor.Call(a.cursorArrow)
 		}
 		return 0
+
+	case wmMouseLeave:
+		a.trackingMouse = false
+		if a.hoverRow != -1 {
+			a.hoverRow = -1
+			a.repaint()
+		}
+		return 0
+
+	case wmSetCursor:
+		if (lParam & 0xFFFF) == 1 { // HTCLIENT
+			if !a.dragging && a.hoverRow >= 0 && !a.cfg.ClickThrough {
+				_, _, _ = procSetCursor.Call(a.cursorHand)
+			} else {
+				_, _, _ = procSetCursor.Call(a.cursorArrow)
+			}
+			return 1
+		}
 
 	case wmLButtonUp:
 		if !a.dragging {
@@ -587,8 +701,9 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			_ = SaveConfig(a.cfg)
 			return 0
 		}
+		clientX := int32(int16(lParam & 0xFFFF))
 		clientY := int32(int16((lParam >> 16) & 0xFFFF))
-		switch HitTestRow(clientY, a.winH, a.dpi, a.cfg.ScalePercent) {
+		switch HitTestRowXY(clientX, clientY, a.winW, a.winH, a.dpi, a.cfg.ScalePercent) {
 		case 0:
 			if a.popup != nil {
 				a.popup.OpenOrToggle(DetailCPU)
@@ -603,9 +718,8 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			}
 		case 3, 4:
 			if a.popup != nil {
-				a.popup.Close()
+				a.popup.OpenOrToggle(DetailNet)
 			}
-			openResourceMonitor()
 		}
 		return 0
 
@@ -640,6 +754,7 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			)
 		}
 		a.repaint()
+		a.repaintPopupIfOpen()
 		return 0
 
 	case wmDisplayChange:
@@ -648,6 +763,7 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		_, _, _ = procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
 		x, y := SnapAndClamp(rc.Left, rc.Top, a.winW, a.winH, work, a.cfg.SnapToEdge, snapDistancePx)
 		a.moveWindow(x, y)
+		a.repaintPopupIfOpen()
 		_ = SaveConfig(a.cfg)
 		return 0
 
@@ -693,12 +809,18 @@ func runApp() error {
 	dpi := getSystemDPI()
 	winW, winH := scaledSize(dpi, cfg.ScalePercent)
 
+	cursor, _, _ := procLoadCursorW.Call(0, idcArrow)
+	handCursor, _, _ := procLoadCursorW.Call(0, idcHand)
+
 	app := &App{
-		cfg:     cfg,
-		sampler: sampler,
-		dpi:     dpi,
-		winW:    winW,
-		winH:    winH,
+		cfg:         cfg,
+		sampler:     sampler,
+		dpi:         dpi,
+		winW:        winW,
+		winH:        winH,
+		hoverRow:    -1,
+		cursorArrow: cursor,
+		cursorHand:  handCursor,
 	}
 	activeApp = app
 
@@ -709,7 +831,6 @@ func runApp() error {
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	clsName, _ := syscall.UTF16PtrFromString("LiteMonitorFloatingWnd")
 	winTitle, _ := syscall.UTF16PtrFromString("LiteMonitor")
-	cursor, _, _ := procLoadCursorW.Call(0, idcArrow)
 
 	wc := wndClassExW{
 		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),

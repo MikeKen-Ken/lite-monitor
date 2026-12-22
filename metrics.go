@@ -3,18 +3,43 @@ package main
 import (
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 	"unsafe"
 )
 
+const maxHistoryPoints = 30
+
 type Metrics struct {
-	CPU     int
-	GPU     int // -1 when unavailable
-	Mem     int
-	UpBps   uint64
-	DownBps uint64
+	CPU           int
+	GPU           int // -1 when unavailable
+	Mem           int
+	UpBps         uint64
+	DownBps       uint64
+	MemUsedBytes  uint64
+	MemTotalBytes uint64
+	GPUTempC      int // -1 when unavailable
+	GPUVramUsed   uint64
+	GPUVramTotal  uint64
+	GPUName       string
+}
+
+type HistorySnapshot struct {
+	CPU     []int
+	GPU     []int
+	Mem     []int
+	UpBps   []uint64
+	DownBps []uint64
+}
+
+type histPoint struct {
+	cpu     int
+	gpu     int
+	mem     int
+	upBps   uint64
+	downBps uint64
 }
 
 type fileTime struct {
@@ -41,6 +66,12 @@ type memoryStatusEx struct {
 type nvmlUtilization struct {
 	GPU    uint32
 	Memory uint32
+}
+
+type nvmlMemory struct {
+	Total uint64
+	Free  uint64
+	Used  uint64
 }
 
 // Exact layout of MIB_IF_ROW2 on Windows amd64 (1352 bytes).
@@ -141,15 +172,23 @@ type Sampler struct {
 	prevOut    uint64
 	prevNetAt  time.Time
 
-	nvmlReady   bool
-	nvmlDLL     *syscall.DLL
-	nvmlInit    *syscall.Proc
-	nvmlShut    *syscall.Proc
+	nvmlReady       bool
+	nvmlDLL         *syscall.DLL
+	nvmlInit        *syscall.Proc
+	nvmlShut        *syscall.Proc
 	nvmlGetCnt      *syscall.Proc
 	nvmlGetHdl      *syscall.Proc
 	nvmlGetUtil     *syscall.Proc
 	nvmlGetProcUtil *syscall.Proc
+	nvmlGetTemp     *syscall.Proc
+	nvmlGetMemInfo  *syscall.Proc
+	nvmlGetName     *syscall.Proc
 	nvmlHandles     []uintptr
+	nvmlNames       []string
+
+	hist     [maxHistoryPoints]histPoint
+	histHead int
+	histLen  int
 
 	pdhReady      bool
 	pdhDLL        *syscall.DLL
@@ -246,8 +285,50 @@ func (s *Sampler) initNVML() bool {
 	if procUtil, err := dll.FindProc("nvmlDeviceGetProcessUtilization"); err == nil {
 		s.nvmlGetProcUtil = procUtil
 	}
+	if tempProc, err := dll.FindProc("nvmlDeviceGetTemperature"); err == nil {
+		s.nvmlGetTemp = tempProc
+	}
+	if memProc, err := dll.FindProc("nvmlDeviceGetMemoryInfo"); err == nil {
+		s.nvmlGetMemInfo = memProc
+	}
+	if nameProc, err := dll.FindProc("nvmlDeviceGetName"); err == nil {
+		s.nvmlGetName = nameProc
+	}
 	s.nvmlHandles = handles
+	s.nvmlNames = make([]string, len(handles))
+	if s.nvmlGetName != nil {
+		var buf [96]byte
+		for i, h := range handles {
+			buf[0] = 0
+			r1, _, _ := s.nvmlGetName.Call(h, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+			if r1 == 0 {
+				n := 0
+				for n < len(buf) && buf[n] != 0 {
+					n++
+				}
+				s.nvmlNames[i] = shortenGPUName(string(buf[:n]))
+			}
+		}
+	}
 	return true
+}
+
+func shortenGPUName(name string) string {
+	s := strings.TrimSpace(name)
+	prefixes := []string{
+		"NVIDIA GeForce ",
+		"NVIDIA ",
+		"AMD Radeon ",
+		"AMD ",
+		"Intel(R) ",
+		"Intel ",
+	}
+	for _, p := range prefixes {
+		if len(s) > len(p) && strings.EqualFold(s[:len(p)], p) {
+			return strings.TrimSpace(s[len(p):])
+		}
+	}
+	return s
 }
 
 func (s *Sampler) initPDHGPU() bool {
@@ -314,6 +395,11 @@ func (s *Sampler) Close() {
 		}
 		s.nvmlReady = false
 		s.nvmlHandles = nil
+		s.nvmlNames = nil
+		s.nvmlGetTemp = nil
+		s.nvmlGetMemInfo = nil
+		s.nvmlGetName = nil
+		s.nvmlGetProcUtil = nil
 	}
 	if s.pdhReady {
 		if s.pdhCloseQuery != nil && s.pdhQuery != 0 {
@@ -334,16 +420,66 @@ func (s *Sampler) Sample() Metrics {
 	defer s.mu.Unlock()
 
 	cpu := s.sampleCPU()
-	mem := sampleMemory()
-	gpu := s.sampleGPU()
+	mem, memUsed, memTotal := sampleMemory()
+	gpu, gpuTemp, vramUsed, vramTotal, gpuName := s.sampleGPU()
 	up, down := s.sampleNetwork()
-	return Metrics{
-		CPU:     cpu,
-		GPU:     gpu,
-		Mem:     mem,
-		UpBps:   up,
-		DownBps: down,
+	m := Metrics{
+		CPU:           cpu,
+		GPU:           gpu,
+		Mem:           mem,
+		UpBps:         up,
+		DownBps:       down,
+		MemUsedBytes:  memUsed,
+		MemTotalBytes: memTotal,
+		GPUTempC:      gpuTemp,
+		GPUVramUsed:   vramUsed,
+		GPUVramTotal:  vramTotal,
+		GPUName:       gpuName,
 	}
+	s.recordHistory(m)
+	return m
+}
+
+func (s *Sampler) recordHistory(m Metrics) {
+	s.hist[s.histHead] = histPoint{
+		cpu:     m.CPU,
+		gpu:     m.GPU,
+		mem:     m.Mem,
+		upBps:   m.UpBps,
+		downBps: m.DownBps,
+	}
+	s.histHead = (s.histHead + 1) % maxHistoryPoints
+	if s.histLen < maxHistoryPoints {
+		s.histLen++
+	}
+}
+
+// History returns a thread-safe snapshot of up to 30 recent samples ordered oldest -> newest.
+func (s *Sampler) History() HistorySnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	n := s.histLen
+	if n == 0 {
+		return HistorySnapshot{}
+	}
+	snap := HistorySnapshot{
+		CPU:     make([]int, n),
+		GPU:     make([]int, n),
+		Mem:     make([]int, n),
+		UpBps:   make([]uint64, n),
+		DownBps: make([]uint64, n),
+	}
+	start := (s.histHead - n + maxHistoryPoints) % maxHistoryPoints
+	for i := 0; i < n; i++ {
+		p := s.hist[(start+i)%maxHistoryPoints]
+		snap.CPU[i] = p.cpu
+		snap.GPU[i] = p.gpu
+		snap.Mem[i] = p.mem
+		snap.UpBps[i] = p.upBps
+		snap.DownBps[i] = p.downBps
+	}
+	return snap
 }
 
 func (s *Sampler) sampleCPU() int {
@@ -396,23 +532,30 @@ func (s *Sampler) sampleCPU() int {
 	return pct
 }
 
-func sampleMemory() int {
+func sampleMemory() (pct int, usedBytes, totalBytes uint64) {
 	var ms memoryStatusEx
 	ms.DwLength = uint32(unsafe.Sizeof(ms))
 	r1, _, _ := procGlobalMemoryStatusEx.Call(uintptr(unsafe.Pointer(&ms)))
 	if r1 == 0 {
-		return 0
+		return 0, 0, 0
 	}
-	if ms.DwMemoryLoad > 100 {
-		return 100
+	pct = int(ms.DwMemoryLoad)
+	if pct > 100 {
+		pct = 100
 	}
-	return int(ms.DwMemoryLoad)
+	totalBytes = ms.UllTotalPhys
+	if ms.UllTotalPhys >= ms.UllAvailPhys {
+		usedBytes = ms.UllTotalPhys - ms.UllAvailPhys
+	}
+	return pct, usedBytes, totalBytes
 }
 
-func (s *Sampler) sampleGPU() int {
-	if s.nvmlReady {
+func (s *Sampler) sampleGPU() (pct, tempC int, vramUsed, vramTotal uint64, gpuName string) {
+	tempC = -1
+	if s.nvmlReady && len(s.nvmlHandles) > 0 {
 		maxGPU := -1
-		for _, h := range s.nvmlHandles {
+		bestIdx := 0
+		for i, h := range s.nvmlHandles {
 			var util nvmlUtilization
 			r1, _, _ := s.nvmlGetUtil.Call(h, uintptr(unsafe.Pointer(&util)))
 			if r1 == 0 {
@@ -422,22 +565,42 @@ func (s *Sampler) sampleGPU() int {
 				}
 				if v > maxGPU {
 					maxGPU = v
+					bestIdx = i
 				}
 			}
 		}
 		if maxGPU >= 0 {
-			return maxGPU
+			bestHdl := s.nvmlHandles[bestIdx]
+			if bestIdx < len(s.nvmlNames) {
+				gpuName = s.nvmlNames[bestIdx]
+			}
+			if s.nvmlGetTemp != nil {
+				var temp uint32
+				r1, _, _ := s.nvmlGetTemp.Call(bestHdl, 0, uintptr(unsafe.Pointer(&temp)))
+				if r1 == 0 {
+					tempC = int(temp)
+				}
+			}
+			if s.nvmlGetMemInfo != nil {
+				var memInfo nvmlMemory
+				r1, _, _ := s.nvmlGetMemInfo.Call(bestHdl, uintptr(unsafe.Pointer(&memInfo)))
+				if r1 == 0 {
+					vramUsed = memInfo.Used
+					vramTotal = memInfo.Total
+				}
+			}
+			return maxGPU, tempC, vramUsed, vramTotal, gpuName
 		}
 	}
 
 	if s.pdhReady {
 		r1, _, _ := s.pdhCollect.Call(s.pdhQuery)
 		if r1 != 0 {
-			return -1
+			return -1, -1, 0, 0, ""
 		}
 		if !s.pdhPrimed {
 			s.pdhPrimed = true
-			return -1
+			return -1, -1, 0, 0, ""
 		}
 		var bufSize, itemCount uint32
 		r1, _, _ = s.pdhGetArray.Call(
@@ -448,7 +611,7 @@ func (s *Sampler) sampleGPU() int {
 			0,
 		)
 		if r1 != pdhMoreData || bufSize == 0 {
-			return -1
+			return -1, -1, 0, 0, ""
 		}
 		if uint32(cap(s.pdhBuf)) < bufSize {
 			s.pdhBuf = make([]byte, bufSize)
@@ -463,7 +626,7 @@ func (s *Sampler) sampleGPU() int {
 			uintptr(unsafe.Pointer(&s.pdhBuf[0])),
 		)
 		if r1 != 0 || itemCount == 0 {
-			return -1
+			return -1, -1, 0, 0, ""
 		}
 		items := unsafe.Slice((*pdhFmtCounterValueItemW)(unsafe.Pointer(&s.pdhBuf[0])), int(itemCount))
 		var sum float64
@@ -474,17 +637,17 @@ func (s *Sampler) sampleGPU() int {
 				}
 			}
 		}
-		pct := int(math.Round(sum))
+		pct = int(math.Round(sum))
 		if pct > 100 {
 			pct = 100
 		}
 		if pct < 0 {
 			pct = 0
 		}
-		return pct
+		return pct, -1, 0, 0, ""
 	}
 
-	return -1
+	return -1, -1, 0, 0, ""
 }
 
 func (s *Sampler) sampleNetwork() (upBps, downBps uint64) {

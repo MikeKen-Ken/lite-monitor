@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -15,20 +16,20 @@ func TestNvmlProcUtilStructSize(t *testing.T) {
 
 func TestAggregateProcesses(t *testing.T) {
 	raw := []ProcEntry{
-		{Name: "chrome.exe", Count: 1, CPUPct: 2.5, GPUPct: 3, MemBytes: 200 * 1024 * 1024},
-		{Name: "Chrome.exe", Count: 1, CPUPct: 4.5, GPUPct: 5, MemBytes: 300 * 1024 * 1024},
-		{Name: "idle_app.exe", Count: 1, CPUPct: 0.0, GPUPct: 0, MemBytes: 50 * 1024 * 1024},
-		{Name: "code.exe", Count: 1, CPUPct: 12.0, GPUPct: 0, MemBytes: 400 * 1024 * 1024},
+		{Name: "chrome.exe", Count: 1, CPUPct: 2.5, GPUPct: 3, MemBytes: 200 * 1024 * 1024, SamplePID: 101},
+		{Name: "Chrome.exe", Count: 1, CPUPct: 4.5, GPUPct: 5, MemBytes: 300 * 1024 * 1024, SamplePID: 102},
+		{Name: "idle_app.exe", Count: 1, CPUPct: 0.0, GPUPct: 0, MemBytes: 50 * 1024 * 1024, SamplePID: 103},
+		{Name: "code.exe", Count: 1, CPUPct: 12.0, GPUPct: 0, MemBytes: 400 * 1024 * 1024, SamplePID: 104},
 	}
 
 	cpuTop := AggregateProcesses(raw, DetailCPU, 2)
 	if len(cpuTop) != 2 {
 		t.Fatalf("cpuTop len = %d, want 2", len(cpuTop))
 	}
-	if cpuTop[0].Name != "code" || cpuTop[0].CPUPct != 12.0 {
+	if cpuTop[0].Name != "code" || cpuTop[0].CPUPct != 12.0 || cpuTop[0].SamplePID != 104 {
 		t.Fatalf("unexpected cpuTop[0]: %+v", cpuTop[0])
 	}
-	if cpuTop[1].Name != "chrome" || cpuTop[1].Count != 2 || cpuTop[1].CPUPct != 7.0 {
+	if cpuTop[1].Name != "chrome" || cpuTop[1].Count != 2 || cpuTop[1].CPUPct != 7.0 || cpuTop[1].SamplePID != 101 {
 		t.Fatalf("unexpected cpuTop[1]: %+v", cpuTop[1])
 	}
 
@@ -115,5 +116,118 @@ func TestProcSamplerLive(t *testing.T) {
 	t.Logf("GPU source=%s count=%d", s.GPUSource, len(gpuTop))
 	if os.Getenv("CI") == "" && s.GPUSource == "nvml" && len(gpuTop) > 0 {
 		t.Logf("GPU top1=%s (%d) %d%%", gpuTop[0].Name, gpuTop[0].Count, gpuTop[0].GPUPct)
+	}
+}
+
+func TestETWStructSizes(t *testing.T) {
+	if got := unsafe.Sizeof(eventTraceProperties{}); got != 120 {
+		t.Fatalf("eventTraceProperties size = %d, want 120", got)
+	}
+	if got := unsafe.Sizeof(etwEventTrace{}); got != 88 {
+		t.Fatalf("etwEventTrace size = %d, want 88", got)
+	}
+	if got := unsafe.Sizeof(etwTraceLogfileHeader{}); got != 280 {
+		t.Fatalf("etwTraceLogfileHeader size = %d, want 280", got)
+	}
+	if got := unsafe.Sizeof(eventTraceLogfileW{}); got != 448 {
+		t.Fatalf("eventTraceLogfileW size = %d, want 448", got)
+	}
+	if got := unsafe.Sizeof(etwEventRecord{}); got != 112 {
+		t.Fatalf("etwEventRecord size = %d, want 112", got)
+	}
+}
+
+func TestDetailNetTitle(t *testing.T) {
+	if got := DetailNet.Title(8); got != "网络活动 Top 8" {
+		t.Fatalf("DetailNet.Title(8) = %q, want %q", got, "网络活动 Top 8")
+	}
+}
+
+func TestAggregateNetProcesses(t *testing.T) {
+	items := []NetProcEntry{
+		{Name: "chrome.exe", Count: 1, TCPConns: 3, UDPConns: 1, UpBps: 100, DownBps: 500, SamplePID: 201},
+		{Name: "Chrome.exe", Count: 1, TCPConns: 2, UDPConns: 2, UpBps: 200, DownBps: 300, SamplePID: 202},
+		{Name: "curl.exe", Count: 1, TCPConns: 1, UDPConns: 0, UpBps: 1000, DownBps: 5000, SamplePID: 203},
+		{Name: "idle.exe", Count: 1, TCPConns: 0, UDPConns: 0, UpBps: 0, DownBps: 0, SamplePID: 204},
+		{Name: "dns.exe", Count: 1, TCPConns: 0, UDPConns: 6, UpBps: 0, DownBps: 0, SamplePID: 205},
+	}
+
+	// Connection-count mode: chrome weight = 5*2+3 = 13, dns = 6, curl = 2; idle filtered out.
+	connTop := AggregateNetProcesses(items, false, 2)
+	if len(connTop) != 2 {
+		t.Fatalf("connTop len = %d, want 2", len(connTop))
+	}
+	if connTop[0].Name != "chrome" || connTop[0].Count != 2 || connTop[0].TCPConns != 5 || connTop[0].UDPConns != 3 || connTop[0].SamplePID != 201 || connTop[0].HasSpeed {
+		t.Fatalf("unexpected connTop[0]: %+v", connTop[0])
+	}
+	if connTop[1].Name != "dns" || connTop[1].UDPConns != 6 {
+		t.Fatalf("unexpected connTop[1]: %+v", connTop[1])
+	}
+
+	// Speed mode: curl (6000) > chrome (1100) > dns (0 B/s, 6 UDP); idle filtered out.
+	speedTop := AggregateNetProcesses(items, true, 8)
+	if len(speedTop) != 3 {
+		t.Fatalf("speedTop len = %d, want 3", len(speedTop))
+	}
+	if speedTop[0].Name != "curl" || speedTop[0].DownBps != 5000 || !speedTop[0].HasSpeed {
+		t.Fatalf("unexpected speedTop[0]: %+v", speedTop[0])
+	}
+	if speedTop[1].Name != "chrome" || speedTop[1].UpBps != 300 || speedTop[1].DownBps != 800 {
+		t.Fatalf("unexpected speedTop[1]: %+v", speedTop[1])
+	}
+	if speedTop[2].Name != "dns" {
+		t.Fatalf("unexpected speedTop[2]: %+v", speedTop[2])
+	}
+}
+
+func TestGetProcessImagePathAndElevated(t *testing.T) {
+	if got := GetProcessImagePath(0); got != "" {
+		t.Fatalf("GetProcessImagePath(0) = %q, want empty", got)
+	}
+	p := GetProcessImagePath(uint32(os.Getpid()))
+	if p == "" {
+		t.Fatalf("GetProcessImagePath(self) returned empty")
+	}
+	if !strings.HasSuffix(strings.ToLower(p), ".exe") {
+		t.Fatalf("expected .exe path, got %q", p)
+	}
+	if _, err := os.Stat(p); err != nil {
+		t.Fatalf("image path does not exist: %q (%v)", p, err)
+	}
+	elevated := IsProcessElevated()
+	t.Logf("self path=%q elevated=%v", p, elevated)
+}
+
+func TestNetSpeedTrackerNoAdminSafe(t *testing.T) {
+	tr := NewNetSpeedTracker()
+	if !IsProcessElevated() {
+		if tr.Start() {
+			tr.Stop()
+			t.Fatalf("expected Start() to return false when non-elevated")
+		}
+		if tr.Active() {
+			t.Fatalf("expected Active() == false when non-elevated")
+		}
+		tr.Stop() // must be safe no-op
+	}
+}
+
+func TestSampleNetworkTopLive(t *testing.T) {
+	entries, hasSpeed := SampleNetworkTop(8, nil)
+	if hasSpeed {
+		t.Fatalf("expected hasSpeed=false with nil tracker")
+	}
+	t.Logf("network top count=%d", len(entries))
+	for i, e := range entries {
+		t.Logf("  #%d %s (%d) tcp=%d udp=%d pid=%d", i+1, e.Name, e.Count, e.TCPConns, e.UDPConns, e.SamplePID)
+		if e.SamplePID == 0 {
+			t.Fatalf("entry %+v missing SamplePID", e)
+		}
+		if e.TCPConns+e.UDPConns == 0 {
+			t.Fatalf("entry %+v has zero connections", e)
+		}
+	}
+	if len(entries) == 0 && os.Getenv("CI") == "" {
+		t.Fatalf("expected at least 1 active network process locally")
 	}
 }

@@ -88,6 +88,7 @@ func TestConfigRoundTrip(t *testing.T) {
 		AlwaysOnTop:    true,
 		PollIntervalMs: 1000,
 		ScalePercent:   115,
+		Theme:          "slate",
 	}
 	if err := SaveConfigTo(p, in); err != nil {
 		t.Fatalf("SaveConfigTo: %v", err)
@@ -113,8 +114,8 @@ func TestScaleAndResizeAnchor(t *testing.T) {
 	}
 
 	w150, h150 := scaledSize(96, 150)
-	if w150 != 207 || h150 != 219 {
-		t.Fatalf("scaledSize(96, 150) = (%d,%d), want (207,219)", w150, h150)
+	if w150 != 222 || h150 != 243 {
+		t.Fatalf("scaledSize(96, 150) = (%d,%d), want (222,243)", w150, h150)
 	}
 
 	work := Rect{Left: 48, Top: 0, Right: 1920, Bottom: 1080}
@@ -144,6 +145,9 @@ func TestSamplerSmokeLive(t *testing.T) {
 	if m.Mem <= 0 || m.Mem > 100 {
 		t.Fatalf("unexpected memory usage: %d", m.Mem)
 	}
+	if m.MemTotalBytes == 0 || m.MemUsedBytes == 0 || m.MemUsedBytes > m.MemTotalBytes {
+		t.Fatalf("unexpected memory bytes: used=%d total=%d", m.MemUsedBytes, m.MemTotalBytes)
+	}
 	if m.CPU < 0 || m.CPU > 100 {
 		t.Fatalf("unexpected CPU usage: %d", m.CPU)
 	}
@@ -154,11 +158,85 @@ func TestSamplerSmokeLive(t *testing.T) {
 			t.Fatalf("GPU unavailable (source=%s)", s.GPUSource)
 		}
 	}
+	if s.GPUSource == "nvml" {
+		if m.GPUVramTotal == 0 || m.GPUVramUsed > m.GPUVramTotal {
+			t.Fatalf("unexpected NVML VRAM values: used=%d total=%d", m.GPUVramUsed, m.GPUVramTotal)
+		}
+		if m.GPUTempC < 0 || m.GPUTempC > 130 {
+			t.Fatalf("unexpected NVML GPU temp: %d", m.GPUTempC)
+		}
+		if m.GPUName == "" {
+			t.Fatalf("expected non-empty NVML GPUName")
+		}
+		t.Logf("NVML gpu=%q temp=%dC vram=%d/%d MB", m.GPUName, m.GPUTempC, m.GPUVramUsed/(1024*1024), m.GPUVramTotal/(1024*1024))
+	}
+	hist := s.History()
+	if len(hist.CPU) != 2 || len(hist.GPU) != 2 || len(hist.Mem) != 2 || len(hist.UpBps) != 2 || len(hist.DownBps) != 2 {
+		t.Fatalf("unexpected history lengths: %+v", hist)
+	}
 	if s.ActiveNICs < 1 {
 		if os.Getenv("CI") != "" {
 			t.Logf("No hardware NIC detected on CI runner, skipping strict NIC assertion")
 		} else {
 			t.Fatalf("expected >= 1 active hardware NIC, got %d", s.ActiveNICs)
 		}
+	}
+}
+
+func TestShortenGPUName(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"NVIDIA GeForce RTX 5060 Ti", "RTX 5060 Ti"},
+		{"NVIDIA RTX A4000", "RTX A4000"},
+		{"AMD Radeon RX 7900 XTX", "RX 7900 XTX"},
+		{"Intel(R) Arc(TM) A770", "Arc(TM) A770"},
+		{"  Custom GPU  ", "Custom GPU"},
+	}
+	for _, tc := range cases {
+		if got := shortenGPUName(tc.in); got != tc.want {
+			t.Errorf("shortenGPUName(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestHistoryRingBuffer(t *testing.T) {
+	s := &Sampler{}
+	if h := s.History(); len(h.CPU) != 0 {
+		t.Fatalf("expected empty history, got %d", len(h.CPU))
+	}
+
+	for i := 0; i < 35; i++ {
+		s.recordHistory(Metrics{
+			CPU:     i,
+			GPU:     i + 1,
+			Mem:     i + 2,
+			UpBps:   uint64(i * 100),
+			DownBps: uint64(i * 200),
+		})
+	}
+
+	h := s.History()
+	if len(h.CPU) != maxHistoryPoints || len(h.GPU) != maxHistoryPoints || len(h.Mem) != maxHistoryPoints || len(h.UpBps) != maxHistoryPoints || len(h.DownBps) != maxHistoryPoints {
+		t.Fatalf("expected %d history points, got cpu=%d", maxHistoryPoints, len(h.CPU))
+	}
+	for i := 0; i < maxHistoryPoints; i++ {
+		want := i + 5
+		if h.CPU[i] != want {
+			t.Fatalf("h.CPU[%d] = %d, want %d", i, h.CPU[i], want)
+		}
+		if h.GPU[i] != want+1 || h.Mem[i] != want+2 {
+			t.Fatalf("unexpected GPU/Mem at %d: gpu=%d mem=%d", i, h.GPU[i], h.Mem[i])
+		}
+		if h.UpBps[i] != uint64(want*100) || h.DownBps[i] != uint64(want*200) {
+			t.Fatalf("unexpected net bps at %d: up=%d down=%d", i, h.UpBps[i], h.DownBps[i])
+		}
+	}
+
+	// Verify returned slice is a copy.
+	h.CPU[0] = 999
+	if got := s.History().CPU[0]; got != 5 {
+		t.Fatalf("History() returned aliased slice; got %d, want 5", got)
 	}
 }

@@ -22,14 +22,16 @@ const (
 	DetailCPU
 	DetailGPU
 	DetailMem
+	DetailNet
 )
 
 type ProcEntry struct {
-	Name     string
-	Count    int
-	CPUPct   float64
-	GPUPct   int
-	MemBytes uint64
+	Name      string
+	Count     int
+	CPUPct    float64
+	GPUPct    int
+	MemBytes  uint64
+	SamplePID uint32
 }
 
 type rawProcInfo struct {
@@ -72,6 +74,8 @@ func (k DetailKind) Title(limit int) string {
 		return fmt.Sprintf("GPU 占用 Top %d", limit)
 	case DetailMem:
 		return fmt.Sprintf("内存占用 Top %d", limit)
+	case DetailNet:
+		return fmt.Sprintf("网络活动 Top %d", limit)
 	default:
 		return "进程占用"
 	}
@@ -144,11 +148,12 @@ func AggregateProcesses(items []ProcEntry, kind DetailKind, limit int) []ProcEnt
 		b, ok := groups[key]
 		if !ok {
 			groups[key] = &bucket{entry: ProcEntry{
-				Name:     norm,
-				Count:    cnt,
-				CPUPct:   it.CPUPct,
-				GPUPct:   it.GPUPct,
-				MemBytes: it.MemBytes,
+				Name:      norm,
+				Count:     cnt,
+				CPUPct:    it.CPUPct,
+				GPUPct:    it.GPUPct,
+				MemBytes:  it.MemBytes,
+				SamplePID: it.SamplePID,
 			}}
 			continue
 		}
@@ -156,6 +161,9 @@ func AggregateProcesses(items []ProcEntry, kind DetailKind, limit int) []ProcEnt
 		b.entry.CPUPct += it.CPUPct
 		b.entry.GPUPct += it.GPUPct
 		b.entry.MemBytes += it.MemBytes
+		if b.entry.SamplePID == 0 && it.SamplePID != 0 {
+			b.entry.SamplePID = it.SamplePID
+		}
 	}
 
 	out := make([]ProcEntry, 0, len(groups))
@@ -492,9 +500,10 @@ func (ps *ProcSampler) SampleTop(kind DetailKind, limit int) ([]ProcEntry, bool)
 		items := make([]ProcEntry, 0, len(raw))
 		for _, p := range raw {
 			items = append(items, ProcEntry{
-				Name:     p.Name,
-				Count:    1,
-				MemBytes: p.MemBytes,
+				Name:      p.Name,
+				Count:     1,
+				MemBytes:  p.MemBytes,
+				SamplePID: p.PID,
 			})
 		}
 		return AggregateProcesses(items, DetailMem, limit), true
@@ -530,10 +539,11 @@ func (ps *ProcSampler) SampleTop(kind DetailKind, limit int) ([]ProcEntry, bool)
 				pct = 100
 			}
 			items = append(items, ProcEntry{
-				Name:     cur.Name,
-				Count:    1,
-				CPUPct:   pct,
-				MemBytes: cur.MemBytes,
+				Name:      cur.Name,
+				Count:     1,
+				CPUPct:    pct,
+				MemBytes:  cur.MemBytes,
+				SamplePID: cur.PID,
 			})
 		}
 		return AggregateProcesses(items, DetailCPU, limit), true
@@ -558,10 +568,11 @@ func (ps *ProcSampler) SampleTop(kind DetailKind, limit int) ([]ProcEntry, bool)
 				mem = p.MemBytes
 			}
 			items = append(items, ProcEntry{
-				Name:     name,
-				Count:    1,
-				GPUPct:   pct,
-				MemBytes: mem,
+				Name:      name,
+				Count:     1,
+				GPUPct:    pct,
+				MemBytes:  mem,
+				SamplePID: pid,
 			})
 		}
 		return AggregateProcesses(items, DetailGPU, limit), true
