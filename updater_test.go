@@ -137,3 +137,13 @@ func TestDownloadAndVerifySha256Mismatch(t *testing.T) {
 		t.Fatalf("expected temp/target files cleaned up, found %v", filepath.Join(destDir, entries[0].Name()))
 	}
 }
+
+func TestBuildRestartCmdIncludesRelaunch(t *testing.T) {
+	cmd := buildRestartCmd(`C:\Program Files\LiteMonitor\LiteMonitor.exe`)
+	if cmd == nil {
+		t.Fatalf("expected non-nil exec.Cmd")
+	}
+	if len(cmd.Args) < 2 || cmd.Args[1] != "--relaunch" {
+		t.Fatalf("expected --relaunch arg in restart cmd, got %v", cmd.Args)
+	}
+}

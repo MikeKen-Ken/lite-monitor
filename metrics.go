@@ -166,13 +166,16 @@ type Sampler struct {
 	prevIdle   uint64
 	prevKernel uint64
 	prevUser   uint64
+	prevCPUAt  time.Time
 
-	hasPrevNet bool
-	prevIn     uint64
-	prevOut    uint64
-	prevNetAt  time.Time
+	hasPrevNet    bool
+	prevNetByLUID map[uint64][2]uint64
+	prevNetAt     time.Time
 
+	nvmlEverReady   bool
 	nvmlReady       bool
+	nvmlFailStreak  int
+	nvmlLastReinit  time.Time
 	nvmlDLL         *syscall.DLL
 	nvmlInit        *syscall.Proc
 	nvmlShut        *syscall.Proc
@@ -203,6 +206,11 @@ type Sampler struct {
 	pdhCounter    uintptr
 	pdhPrimed     bool
 	pdhBuf        []byte
+
+	procPdhQuery   uintptr
+	procPdhCounter uintptr
+	procPdhPrimed  bool
+	procPdhBuf     []byte
 
 	cpuPDHReady   bool
 	cpuPDHDLL     *syscall.DLL
@@ -290,7 +298,9 @@ func (s *Sampler) initNVML() bool {
 		return false
 	}
 
+	s.nvmlEverReady = true
 	s.nvmlReady = true
+	s.nvmlFailStreak = 0
 	s.nvmlDLL = dll
 	s.nvmlInit = initProc
 	s.nvmlShut = shutProc
@@ -439,6 +449,21 @@ func (s *Sampler) initPDHGPU() bool {
 	r1, _, _ = colP.Call(query)
 	s.pdhPrimed = (r1 == 0)
 
+	// Open a dedicated PDH query for SampleProcessGPU so it never steals
+	// rate counter deltas from sampleGPU().
+	var procQuery, procCounter uintptr
+	var procPrimed bool
+	if r2, _, _ := openP.Call(0, 0, uintptr(unsafe.Pointer(&procQuery))); r2 == 0 && procQuery != 0 {
+		if r3, _, _ := addP.Call(procQuery, uintptr(unsafe.Pointer(pathPtr)), 0, uintptr(unsafe.Pointer(&procCounter))); r3 == 0 && procCounter != 0 {
+			r4, _, _ := colP.Call(procQuery)
+			procPrimed = (r4 == 0)
+		} else {
+			_, _, _ = clsP.Call(procQuery)
+			procQuery = 0
+			procCounter = 0
+		}
+	}
+
 	s.pdhReady = true
 	s.pdhDLL = dll
 	s.pdhOpenQuery = openP
@@ -448,30 +473,46 @@ func (s *Sampler) initPDHGPU() bool {
 	s.pdhCloseQuery = clsP
 	s.pdhQuery = query
 	s.pdhCounter = counter
+	s.procPdhQuery = procQuery
+	s.procPdhCounter = procCounter
+	s.procPdhPrimed = procPrimed
 	return true
+}
+
+func (s *Sampler) closeNVMLLocked() {
+	if !s.nvmlReady {
+		return
+	}
+	if s.nvmlShut != nil {
+		_, _, _ = s.nvmlShut.Call()
+	}
+	if s.nvmlDLL != nil {
+		_ = s.nvmlDLL.Release()
+	}
+	s.nvmlReady = false
+	s.nvmlDLL = nil
+	s.nvmlInit = nil
+	s.nvmlShut = nil
+	s.nvmlGetCnt = nil
+	s.nvmlGetHdl = nil
+	s.nvmlGetUtil = nil
+	s.nvmlHandles = nil
+	s.nvmlNames = nil
+	s.nvmlGetTemp = nil
+	s.nvmlGetMemInfo = nil
+	s.nvmlGetName = nil
+	s.nvmlGetProcUtil = nil
+	s.nvmlGetEncUtil = nil
+	s.nvmlGetDecUtil = nil
 }
 
 func (s *Sampler) Close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.nvmlReady {
-		if s.nvmlShut != nil {
-			_, _, _ = s.nvmlShut.Call()
-		}
-		if s.nvmlDLL != nil {
-			_ = s.nvmlDLL.Release()
-		}
-		s.nvmlReady = false
-		s.nvmlHandles = nil
-		s.nvmlNames = nil
-		s.nvmlGetTemp = nil
-		s.nvmlGetMemInfo = nil
-		s.nvmlGetName = nil
-		s.nvmlGetProcUtil = nil
-		s.nvmlGetEncUtil = nil
-		s.nvmlGetDecUtil = nil
-	}
+	s.closeNVMLLocked()
+	s.nvmlEverReady = false
+	s.nvmlFailStreak = 0
 	if s.cpuPDHReady {
 		if s.cpuPDHClose != nil && s.cpuPDHQuery != 0 {
 			_, _, _ = s.cpuPDHClose.Call(s.cpuPDHQuery)
@@ -488,13 +529,21 @@ func (s *Sampler) Close() {
 		if s.pdhCloseQuery != nil && s.pdhQuery != 0 {
 			_, _, _ = s.pdhCloseQuery.Call(s.pdhQuery)
 		}
+		if s.pdhCloseQuery != nil && s.procPdhQuery != 0 {
+			_, _, _ = s.pdhCloseQuery.Call(s.procPdhQuery)
+		}
 		if s.pdhDLL != nil {
 			_ = s.pdhDLL.Release()
 		}
 		s.pdhReady = false
 		s.pdhQuery = 0
 		s.pdhCounter = 0
+		s.pdhPrimed = false
 		s.pdhBuf = nil
+		s.procPdhQuery = 0
+		s.procPdhCounter = 0
+		s.procPdhPrimed = false
+		s.procPdhBuf = nil
 	}
 }
 
@@ -566,6 +615,13 @@ func (s *Sampler) History() HistorySnapshot {
 }
 
 func (s *Sampler) sampleCPU() int {
+	return s.sampleCPUAt(time.Now())
+}
+
+func (s *Sampler) sampleCPUAt(now time.Time) int {
+	wakeReset := !s.prevCPUAt.IsZero() && isSleepGapOrClockJump(s.prevCPUAt, now)
+	s.prevCPUAt = now
+
 	// Always keep GetSystemTimes warm as a lightweight fallback.
 	fallbackPct := 0
 	hasFallback := false
@@ -579,7 +635,7 @@ func (s *Sampler) sampleCPU() int {
 		i := idle.uint64()
 		k := kernel.uint64()
 		u := user.uint64()
-		if !s.hasPrevCPU {
+		if !s.hasPrevCPU || wakeReset {
 			s.hasPrevCPU = true
 			s.prevIdle, s.prevKernel, s.prevUser = i, k, u
 		} else {
@@ -613,6 +669,10 @@ func (s *Sampler) sampleCPU() int {
 
 	// Primary: Win11 Task Manager's % Processor Utility (includes Turbo Boost scaling).
 	if s.cpuPDHReady {
+		if wakeReset {
+			// Invalidate pre-sleep PDH rate baseline even if the immediate collect fails.
+			s.cpuPDHPrimed = false
+		}
 		if rc, _, _ := s.cpuPDHCollect.Call(s.cpuPDHQuery); rc == 0 {
 			if !s.cpuPDHPrimed {
 				s.cpuPDHPrimed = true
@@ -638,6 +698,9 @@ func (s *Sampler) sampleCPU() int {
 		}
 	}
 
+	if wakeReset {
+		return 0
+	}
 	if hasFallback {
 		return fallbackPct
 	}
@@ -662,58 +725,147 @@ func sampleMemory() (pct int, usedBytes, totalBytes uint64) {
 	return pct, usedBytes, totalBytes
 }
 
-func (s *Sampler) sampleGPU() (pct, tempC int, vramUsed, vramTotal uint64, gpuName string) {
+const (
+	nvmlReinitThreshold = 3
+	nvmlReinitCooldown  = 30 * time.Second
+)
+
+func (s *Sampler) sampleNVMLLocked() (pct, tempC int, vramUsed, vramTotal uint64, gpuName string, ok bool) {
 	tempC = -1
-	if s.nvmlReady && len(s.nvmlHandles) > 0 {
-		maxGPU := -1
-		bestIdx := 0
-		for i, h := range s.nvmlHandles {
-			var util nvmlUtilization
-			r1, _, _ := s.nvmlGetUtil.Call(h, uintptr(unsafe.Pointer(&util)))
-			if r1 == 0 {
-				v := int(util.GPU)
-				if s.nvmlGetEncUtil != nil {
-					var encUtil, period uint32
-					if er, _, _ := s.nvmlGetEncUtil.Call(h, uintptr(unsafe.Pointer(&encUtil)), uintptr(unsafe.Pointer(&period))); er == 0 && int(encUtil) > v {
-						v = int(encUtil)
-					}
+	if !s.nvmlReady || len(s.nvmlHandles) == 0 {
+		return -1, -1, 0, 0, "", false
+	}
+	maxGPU := -1
+	bestIdx := 0
+	for i, h := range s.nvmlHandles {
+		var util nvmlUtilization
+		r1, _, _ := s.nvmlGetUtil.Call(h, uintptr(unsafe.Pointer(&util)))
+		if r1 == 0 {
+			v := int(util.GPU)
+			if s.nvmlGetEncUtil != nil {
+				var encUtil, period uint32
+				if er, _, _ := s.nvmlGetEncUtil.Call(h, uintptr(unsafe.Pointer(&encUtil)), uintptr(unsafe.Pointer(&period))); er == 0 && int(encUtil) > v {
+					v = int(encUtil)
 				}
-				if s.nvmlGetDecUtil != nil {
-					var decUtil, period uint32
-					if dr, _, _ := s.nvmlGetDecUtil.Call(h, uintptr(unsafe.Pointer(&decUtil)), uintptr(unsafe.Pointer(&period))); dr == 0 && int(decUtil) > v {
-						v = int(decUtil)
-					}
+			}
+			if s.nvmlGetDecUtil != nil {
+				var decUtil, period uint32
+				if dr, _, _ := s.nvmlGetDecUtil.Call(h, uintptr(unsafe.Pointer(&decUtil)), uintptr(unsafe.Pointer(&period))); dr == 0 && int(decUtil) > v {
+					v = int(decUtil)
 				}
-				if v > 100 {
-					v = 100
-				}
-				if v > maxGPU {
-					maxGPU = v
-					bestIdx = i
-				}
+			}
+			if v > 100 {
+				v = 100
+			}
+			if v > maxGPU {
+				maxGPU = v
+				bestIdx = i
 			}
 		}
-		if maxGPU >= 0 {
-			bestHdl := s.nvmlHandles[bestIdx]
-			if bestIdx < len(s.nvmlNames) {
-				gpuName = s.nvmlNames[bestIdx]
-			}
-			if s.nvmlGetTemp != nil {
-				var temp uint32
-				r1, _, _ := s.nvmlGetTemp.Call(bestHdl, 0, uintptr(unsafe.Pointer(&temp)))
-				if r1 == 0 {
-					tempC = int(temp)
+	}
+	if maxGPU < 0 {
+		return -1, -1, 0, 0, "", false
+	}
+	bestHdl := s.nvmlHandles[bestIdx]
+	if bestIdx < len(s.nvmlNames) {
+		gpuName = s.nvmlNames[bestIdx]
+	}
+	if s.nvmlGetTemp != nil {
+		var temp uint32
+		r1, _, _ := s.nvmlGetTemp.Call(bestHdl, 0, uintptr(unsafe.Pointer(&temp)))
+		if r1 == 0 {
+			tempC = int(temp)
+		}
+	}
+	if s.nvmlGetMemInfo != nil {
+		var memInfo nvmlMemory
+		r1, _, _ := s.nvmlGetMemInfo.Call(bestHdl, uintptr(unsafe.Pointer(&memInfo)))
+		if r1 == 0 {
+			vramUsed = memInfo.Used
+			vramTotal = memInfo.Total
+		}
+	}
+	return maxGPU, tempC, vramUsed, vramTotal, gpuName, true
+}
+
+type pdhGPUInstance struct {
+	Name  string
+	Value float64
+}
+
+// parsePDHGPUEngineBucket strips the per-process "pid_<N>_" prefix from a Windows PDH
+// GPU Engine instance name so multiple processes on the same physical engine aggregate
+// together while distinct engines (3D, Copy, VideoDecode, VideoEncode) stay separate.
+func parsePDHGPUEngineBucket(instance string) string {
+	s := strings.TrimSpace(instance)
+	if s == "" {
+		return "default"
+	}
+	if strings.HasPrefix(s, "pid_") {
+		rest := s[4:]
+		if sep := strings.IndexByte(rest, '_'); sep > 0 && sep+1 < len(rest) {
+			return rest[sep+1:]
+		}
+	}
+	return s
+}
+
+func addPDHGPUInstance(buckets map[string]float64, name string, value float64) {
+	if math.IsNaN(value) || math.IsInf(value, 0) || value <= 0 {
+		return
+	}
+	buckets[parsePDHGPUEngineBucket(name)] += value
+}
+
+func finalizePDHGPUBuckets(buckets map[string]float64) int {
+	var maxVal float64
+	for _, v := range buckets {
+		if v > maxVal {
+			maxVal = v
+		}
+	}
+	pct := int(math.Round(maxVal))
+	if pct > 100 {
+		pct = 100
+	}
+	if pct < 0 {
+		pct = 0
+	}
+	return pct
+}
+
+// aggregatePDHGPUEngines sums utilization across PIDs per GPU engine bucket and returns
+// the maximum engine utilization (matching Windows 11 Task Manager's overall GPU metric).
+func aggregatePDHGPUEngines(instances []pdhGPUInstance) int {
+	if len(instances) == 0 {
+		return 0
+	}
+	buckets := make(map[string]float64, 8)
+	for _, it := range instances {
+		addPDHGPUInstance(buckets, it.Name, it.Value)
+	}
+	return finalizePDHGPUBuckets(buckets)
+}
+
+func (s *Sampler) sampleGPU() (pct, tempC int, vramUsed, vramTotal uint64, gpuName string) {
+	tempC = -1
+	if s.nvmlEverReady {
+		if p, tc, vu, vt, gn, ok := s.sampleNVMLLocked(); ok {
+			s.nvmlFailStreak = 0
+			return p, tc, vu, vt, gn
+		}
+		// Auto-recover after GPU driver reset / TDR without spamming LoadDLL on non-NVIDIA hosts.
+		s.nvmlFailStreak++
+		if s.nvmlFailStreak >= nvmlReinitThreshold && (s.nvmlLastReinit.IsZero() || time.Since(s.nvmlLastReinit) >= nvmlReinitCooldown) {
+			s.nvmlLastReinit = time.Now()
+			s.closeNVMLLocked()
+			if s.initNVML() {
+				s.GPUSource = "nvml"
+				if p, tc, vu, vt, gn, ok := s.sampleNVMLLocked(); ok {
+					s.nvmlFailStreak = 0
+					return p, tc, vu, vt, gn
 				}
 			}
-			if s.nvmlGetMemInfo != nil {
-				var memInfo nvmlMemory
-				r1, _, _ := s.nvmlGetMemInfo.Call(bestHdl, uintptr(unsafe.Pointer(&memInfo)))
-				if r1 == 0 {
-					vramUsed = memInfo.Used
-					vramTotal = memInfo.Total
-				}
-			}
-			return maxGPU, tempC, vramUsed, vramTotal, gpuName
 		}
 	}
 
@@ -753,22 +905,18 @@ func (s *Sampler) sampleGPU() (pct, tempC int, vramUsed, vramTotal uint64, gpuNa
 			return -1, -1, 0, 0, ""
 		}
 		items := unsafe.Slice((*pdhFmtCounterValueItemW)(unsafe.Pointer(&s.pdhBuf[0])), int(itemCount))
-		var sum float64
+		buckets := make(map[string]float64, 8)
 		for _, it := range items {
-			if it.FmtValue.CStatus == pdhCstatusValid || it.FmtValue.CStatus == pdhCstatusNewData {
-				if it.FmtValue.Value > 0 {
-					sum += it.FmtValue.Value
-				}
+			if it.FmtValue.CStatus != pdhCstatusValid && it.FmtValue.CStatus != pdhCstatusNewData {
+				continue
 			}
+			name := ""
+			if it.SzName != nil {
+				name = ptrToStringUTF16(it.SzName)
+			}
+			addPDHGPUInstance(buckets, name, it.FmtValue.Value)
 		}
-		pct = int(math.Round(sum))
-		if pct > 100 {
-			pct = 100
-		}
-		if pct < 0 {
-			pct = 0
-		}
-		return pct, -1, 0, 0, ""
+		return finalizePDHGPUBuckets(buckets), -1, 0, 0, ""
 	}
 
 	return -1, -1, 0, 0, ""
@@ -783,7 +931,7 @@ func (s *Sampler) sampleNetwork() (upBps, downBps uint64) {
 	defer procFreeMibTable.Call(uintptr(unsafe.Pointer(tablePtr)))
 
 	rows := unsafe.Slice(&tablePtr.Table[0], int(tablePtr.NumEntries))
-	var totalIn, totalOut uint64
+	nics := make(map[uint64][2]uint64, 4)
 	active := 0
 	for i := range rows {
 		r := &rows[i]
@@ -800,30 +948,67 @@ func (s *Sampler) sampleNetwork() (upBps, downBps uint64) {
 			continue
 		}
 		active++
-		totalIn += r.InOctets
-		totalOut += r.OutOctets
+		cur := nics[r.InterfaceLuid]
+		cur[0] += r.InOctets
+		cur[1] += r.OutOctets
+		nics[r.InterfaceLuid] = cur
 	}
 	s.ActiveNICs = active
+	return s.computeNetworkRatesByNIC(nics, time.Now())
+}
 
-	now := time.Now()
-	if !s.hasPrevNet {
+const maxSampleInterval = 15 * time.Second
+
+// isSleepGapOrClockJump detects system suspend/resume (where Go's monotonic clock on
+// Windows freezes while wall clock advances) and negative/excessive intervals.
+func isSleepGapOrClockJump(prevAt, now time.Time) bool {
+	monoDelta := now.Sub(prevAt)
+	if monoDelta <= 0 || monoDelta > maxSampleInterval {
+		return true
+	}
+	wallDelta := now.Round(0).Sub(prevAt.Round(0))
+	if wallDelta < 0 || wallDelta > maxSampleInterval {
+		return true
+	}
+	return false
+}
+
+func (s *Sampler) computeNetworkRates(totalIn, totalOut uint64, now time.Time) (upBps, downBps uint64) {
+	return s.computeNetworkRatesByNIC(map[uint64][2]uint64{0: {totalIn, totalOut}}, now)
+}
+
+// computeNetworkRatesByNIC tracks cumulative octets per NIC InterfaceLuid so that
+// plugging/reconnecting a NIC with large historical byte counters never causes a fake
+// speed spike, and unplugging one NIC never drops another NIC's traffic delta.
+func (s *Sampler) computeNetworkRatesByNIC(nics map[uint64][2]uint64, now time.Time) (upBps, downBps uint64) {
+	if !s.hasPrevNet || s.prevNetAt.IsZero() || isSleepGapOrClockJump(s.prevNetAt, now) {
 		s.hasPrevNet = true
-		s.prevIn = totalIn
-		s.prevOut = totalOut
+		s.prevNetByLUID = make(map[uint64][2]uint64, len(nics))
+		for luid, v := range nics {
+			s.prevNetByLUID[luid] = v
+		}
 		s.prevNetAt = now
 		return 0, 0
 	}
 
 	dt := now.Sub(s.prevNetAt).Seconds()
 	var dIn, dOut uint64
-	if totalIn >= s.prevIn {
-		dIn = totalIn - s.prevIn
+	next := make(map[uint64][2]uint64, len(nics))
+	for luid, cur := range nics {
+		next[luid] = cur
+		old, existed := s.prevNetByLUID[luid]
+		if !existed {
+			// Newly appeared NIC: prime its baseline for the next tick instead of counting historical bytes.
+			continue
+		}
+		if cur[0] >= old[0] {
+			dIn += cur[0] - old[0]
+		}
+		if cur[1] >= old[1] {
+			dOut += cur[1] - old[1]
+		}
 	}
-	if totalOut >= s.prevOut {
-		dOut = totalOut - s.prevOut
-	}
-	s.prevIn = totalIn
-	s.prevOut = totalOut
+	s.prevNetByLUID = next
 	s.prevNetAt = now
 
 	if dt <= 0.05 {

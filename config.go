@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 type Rect struct {
@@ -20,13 +21,53 @@ type Config struct {
 	Opacity        uint8 `json:"opacity"`
 	Locked         bool  `json:"locked"`
 	ClickThrough   bool  `json:"click_through"`
-	SnapToEdge     bool  `json:"snap_to_edge"`
-	AlwaysOnTop     bool  `json:"always_on_top"`
-	PollIntervalMs  int    `json:"poll_interval_ms"`
+	SnapToEdge       bool   `json:"snap_to_edge"`
+	AlwaysOnTop      bool   `json:"always_on_top"`
+	HideOnFullscreen bool   `json:"hide_on_fullscreen"`
+	PollIntervalMs   int    `json:"poll_interval_ms"`
 	ScalePercent     int    `json:"scale_percent"`
 	FontScalePercent int    `json:"font_scale_percent"`
 	Theme            string `json:"theme"`
 	LastUpdateCheck  int64  `json:"last_update_check,omitempty"`
+
+	AnchorEdgeX       string  `json:"anchor_edge_x,omitempty"` // "", "none", "left", "right"
+	AnchorEdgeY       string  `json:"anchor_edge_y,omitempty"` // "", "none", "top", "bottom"
+	AnchorOffsetX     int32   `json:"anchor_offset_x,omitempty"`
+	AnchorOffsetY     int32   `json:"anchor_offset_y,omitempty"`
+	AnchorRelX        float64 `json:"anchor_rel_x,omitempty"`
+	AnchorRelY        float64 `json:"anchor_rel_y,omitempty"`
+	AnchorMonitor     string  `json:"anchor_monitor,omitempty"`
+	AnchorMonitorWork Rect    `json:"anchor_monitor_work,omitempty"`
+}
+
+func (c Config) Anchor() WindowAnchor {
+	return WindowAnchor{
+		HasPos:        c.HasPos,
+		X:             c.X,
+		Y:             c.Y,
+		EdgeX:         c.AnchorEdgeX,
+		EdgeY:         c.AnchorEdgeY,
+		OffsetX:       c.AnchorOffsetX,
+		OffsetY:       c.AnchorOffsetY,
+		RelX:          c.AnchorRelX,
+		RelY:          c.AnchorRelY,
+		MonitorDevice: c.AnchorMonitor,
+		MonitorWork:   c.AnchorMonitorWork,
+	}
+}
+
+func (c *Config) SetAnchor(a WindowAnchor) {
+	c.HasPos = a.HasPos
+	c.X = a.X
+	c.Y = a.Y
+	c.AnchorEdgeX = a.EdgeX
+	c.AnchorEdgeY = a.EdgeY
+	c.AnchorOffsetX = a.OffsetX
+	c.AnchorOffsetY = a.OffsetY
+	c.AnchorRelX = a.RelX
+	c.AnchorRelY = a.RelY
+	c.AnchorMonitor = a.MonitorDevice
+	c.AnchorMonitorWork = a.MonitorWork
 }
 
 func DefaultConfig() Config {
@@ -34,11 +75,19 @@ func DefaultConfig() Config {
 		Opacity:          220,
 		SnapToEdge:       true,
 		AlwaysOnTop:      true,
+		HideOnFullscreen: true,
 		PollIntervalMs:   1000,
 		ScalePercent:     100,
 		FontScalePercent: 100,
 		Theme:            "obsidian",
 	}
+}
+
+func NormalizePollIntervalMs(v int) int {
+	if v < 250 || v > 10000 {
+		return 1000
+	}
+	return v
 }
 
 func NormalizeScalePercent(v int) int {
@@ -89,7 +138,9 @@ func LoadConfig() Config {
 
 func LoadConfigFrom(path string) (Config, error) {
 	cfg := DefaultConfig()
+	saveConfigMu.RLock()
 	data, err := os.ReadFile(path)
+	saveConfigMu.RUnlock()
 	if err != nil {
 		return cfg, err
 	}
@@ -99,9 +150,7 @@ func LoadConfigFrom(path string) (Config, error) {
 	if cfg.Opacity < 60 {
 		cfg.Opacity = 220
 	}
-	if cfg.PollIntervalMs < 250 || cfg.PollIntervalMs > 10000 {
-		cfg.PollIntervalMs = 1000
-	}
+	cfg.PollIntervalMs = NormalizePollIntervalMs(cfg.PollIntervalMs)
 	cfg.ScalePercent = NormalizeScalePercent(cfg.ScalePercent)
 	cfg.FontScalePercent = NormalizeFontScalePercent(cfg.FontScalePercent)
 	cfg.Theme = NormalizeThemeID(cfg.Theme)
@@ -116,22 +165,43 @@ func SaveConfig(cfg Config) error {
 	return SaveConfigTo(p, cfg)
 }
 
+var saveConfigMu sync.RWMutex
+
 func SaveConfigTo(path string, cfg Config) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	saveConfigMu.Lock()
+	defer saveConfigMu.Unlock()
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	tmpFile, err := os.CreateTemp(dir, "config.json.*.tmp")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(path)
-		return os.Rename(tmp, path)
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return err
 	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
 	return nil
 }
 

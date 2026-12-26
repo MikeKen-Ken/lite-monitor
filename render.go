@@ -852,6 +852,216 @@ func makeFont(pxHeight int32, weight int32, face string) uintptr {
 	return h
 }
 
+var gammaLUT [256]float64
+
+func init() {
+	for i := range gammaLUT {
+		gammaLUT[i] = math.Pow(float64(i)/255.0, 0.80)
+	}
+}
+
+type surfaceBgKey struct {
+	w, h        int32
+	radiusBits  uint64
+	borderBits  uint64
+	bgTop       uint32
+	bgBot       uint32
+	border      uint32
+	innerHi     uint32
+}
+
+// layeredSurface holds reusable offscreen DIBs, DCs, and a cached static glass card
+// background so 1Hz / hover repaints avoid per-frame GDI allocations and full-card SDF math.
+type layeredSurface struct {
+	w, h      int32
+	canvasDC  uintptr
+	canvasBmp uintptr
+	oldCanvas uintptr
+	canvasPx  []byte
+
+	maskDC  uintptr
+	maskBmp uintptr
+	oldMask uintptr
+	maskPx  []byte
+
+	bgValid bool
+	bgKey   surfaceBgKey
+	bgPx    []byte
+}
+
+func (s *layeredSurface) ensure(screenDC uintptr, w, h int32) error {
+	if w <= 0 || h <= 0 {
+		return fmt.Errorf("invalid surface size %dx%d", w, h)
+	}
+	if s.canvasDC != 0 && s.maskDC != 0 && s.w == w && s.h == h {
+		return nil
+	}
+	s.Destroy()
+
+	canvasDC, canvasBmp, canvasPx, err := createDIB(screenDC, w, h)
+	if err != nil {
+		return err
+	}
+	oldCanvas, _, _ := procSelectObject.Call(canvasDC, canvasBmp)
+
+	maskDC, maskBmp, maskPx, err := createDIB(screenDC, w, h)
+	if err != nil {
+		_, _, _ = procSelectObject.Call(canvasDC, oldCanvas)
+		_, _, _ = procDeleteObject.Call(canvasBmp)
+		_, _, _ = procDeleteDC.Call(canvasDC)
+		return err
+	}
+	oldMask, _, _ := procSelectObject.Call(maskDC, maskBmp)
+	_, _, _ = procSetBkMode.Call(maskDC, transparent)
+	_, _, _ = procSetTextColor.Call(maskDC, 0x00FFFFFF)
+
+	s.w = w
+	s.h = h
+	s.canvasDC = canvasDC
+	s.canvasBmp = canvasBmp
+	s.oldCanvas = oldCanvas
+	s.canvasPx = canvasPx
+	s.maskDC = maskDC
+	s.maskBmp = maskBmp
+	s.oldMask = oldMask
+	s.maskPx = maskPx
+	s.bgValid = false
+	return nil
+}
+
+func (s *layeredSurface) glassBackground(w, h int32, radius, borderW float64, th Theme) []byte {
+	need := int(w) * int(h) * 4
+	if need <= 0 {
+		return nil
+	}
+	key := surfaceBgKey{
+		w:          w,
+		h:          h,
+		radiusBits: math.Float64bits(radius),
+		borderBits: math.Float64bits(borderW),
+		bgTop:      th.BgTopARGB,
+		bgBot:      th.BgBotARGB,
+		border:     th.BorderARGB,
+		innerHi:    th.InnerHighlightARGB,
+	}
+	if s.bgValid && s.bgKey == key && len(s.bgPx) == need {
+		return s.bgPx
+	}
+	if cap(s.bgPx) < need {
+		s.bgPx = make([]byte, need)
+	} else {
+		s.bgPx = s.bgPx[:need]
+	}
+	drawGlassCard(s.bgPx, int(w), int(h), radius, borderW, th)
+	s.bgKey = key
+	s.bgValid = true
+	return s.bgPx
+}
+
+func (s *layeredSurface) Destroy() {
+	if s == nil {
+		return
+	}
+	if s.maskDC != 0 {
+		if s.oldMask != 0 {
+			_, _, _ = procSelectObject.Call(s.maskDC, s.oldMask)
+			s.oldMask = 0
+		}
+		if s.maskBmp != 0 {
+			_, _, _ = procDeleteObject.Call(s.maskBmp)
+			s.maskBmp = 0
+		}
+		_, _, _ = procDeleteDC.Call(s.maskDC)
+		s.maskDC = 0
+	}
+	if s.canvasDC != 0 {
+		if s.oldCanvas != 0 {
+			_, _, _ = procSelectObject.Call(s.canvasDC, s.oldCanvas)
+			s.oldCanvas = 0
+		}
+		if s.canvasBmp != 0 {
+			_, _, _ = procDeleteObject.Call(s.canvasBmp)
+			s.canvasBmp = 0
+		}
+		_, _, _ = procDeleteDC.Call(s.canvasDC)
+		s.canvasDC = 0
+	}
+	s.w, s.h = 0, 0
+	s.canvasPx = nil
+	s.maskPx = nil
+	s.bgValid = false
+	s.bgPx = nil
+}
+
+type fontCacheKey struct {
+	dpi              uint32
+	scalePercent     int
+	fontScalePercent int
+}
+
+type mainFontSet struct {
+	valid     bool
+	key       fontCacheKey
+	labelFont uintptr
+	valueFont uintptr
+	speedFont uintptr
+}
+
+func (f *mainFontSet) ensure(dpi uint32, scalePercent, fontScalePercent int) {
+	key := fontCacheKey{dpi: dpi, scalePercent: scalePercent, fontScalePercent: fontScalePercent}
+	if f.valid && f.key == key {
+		return
+	}
+	f.Destroy()
+	scale := effectiveScale(dpi, scalePercent)
+	if scale <= 0 {
+		scale = 1.0
+	}
+	fScale := effectiveFontScale(dpi, scalePercent, fontScalePercent)
+	if fScale <= 0 {
+		fScale = scale
+	}
+	labelPx := int32(math.Round(11.8 * fScale))
+	if labelPx < 10 {
+		labelPx = 10
+	}
+	valuePx := int32(math.Round(12.2 * fScale))
+	if valuePx < 10 {
+		valuePx = 10
+	}
+	speedPx := int32(math.Round(11.5 * fScale))
+	if speedPx < 10 {
+		speedPx = 10
+	}
+	f.labelFont = makeFont(labelPx, fwSemiBold, "Microsoft YaHei UI")
+	if f.labelFont == 0 {
+		f.labelFont = makeFont(labelPx, fwSemiBold, "Segoe UI")
+	}
+	f.valueFont = makeFont(valuePx, fwBold, "Segoe UI")
+	if f.valueFont == 0 {
+		f.valueFont = makeFont(valuePx, fwBold, "Microsoft YaHei UI")
+	}
+	f.speedFont = makeFont(speedPx, fwSemiBold, "Segoe UI")
+	if f.speedFont == 0 {
+		f.speedFont = makeFont(speedPx, fwSemiBold, "Microsoft YaHei UI")
+	}
+	f.key = key
+	f.valid = true
+}
+
+func (f *mainFontSet) Destroy() {
+	if f == nil {
+		return
+	}
+	for _, h := range []*uintptr{&f.labelFont, &f.valueFont, &f.speedFont} {
+		if *h != 0 {
+			_, _, _ = procDeleteObject.Call(*h)
+			*h = 0
+		}
+	}
+	f.valid = false
+}
+
 // drawTextLuminance composites white antialiased text drawn on a black scratch DIB
 // into dst using luminance as alpha so layered-window alpha stays spotless.
 func drawTextLuminance(dst, mask []byte, w, h int, maskDC, font uintptr, text string, rc Rect, flags uint32, colorARGB uint32) {
@@ -876,7 +1086,13 @@ func drawTextLuminance(dst, mask []byte, w, h int, maskDC, font uintptr, text st
 		return
 	}
 
-	clear(mask)
+	// Clear only the dirty bounding rect instead of zeroing the full offscreen buffer.
+	rowStartOff := x0 * 4
+	rowEndOff := x1 * 4
+	for y := y0; y < y1; y++ {
+		rowOff := y * w * 4
+		clear(mask[rowOff+rowStartOff : rowOff+rowEndOff])
+	}
 	oldFont, _, _ := procSelectObject.Call(maskDC, font)
 	defer procSelectObject.Call(maskDC, oldFont)
 
@@ -911,7 +1127,7 @@ func drawTextLuminance(dst, mask []byte, w, h int, maskDC, font uintptr, text st
 				continue
 			}
 			// Perceptual gamma boost sharpens thin strokes on compact antialiased text.
-			cov := math.Pow(float64(lum)/255.0, 0.80) * sa
+			cov := gammaLUT[lum] * sa
 			premulOver(dst[off:off+4], sr, sg, sb, cov)
 		}
 	}
@@ -925,7 +1141,12 @@ type usageRowSpec struct {
 // renderMainCardPixels renders the complete floating widget card directly into canvasPx
 // using maskDC/maskPx for antialiased luminance text compositing.
 func renderMainCardPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePercent, fontScalePercent int, th Theme, m Metrics, hoverRow, activeRow int, maskDC uintptr) {
-	if w <= 0 || h <= 0 || len(canvasPx) < int(w)*int(h)*4 {
+	renderMainCardPixelsCached(canvasPx, maskPx, w, h, dpi, scalePercent, fontScalePercent, th, m, hoverRow, activeRow, maskDC, nil, nil)
+}
+
+func renderMainCardPixelsCached(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePercent, fontScalePercent int, th Theme, m Metrics, hoverRow, activeRow int, maskDC uintptr, cachedBg []byte, fonts *mainFontSet) {
+	need := int(w) * int(h) * 4
+	if w <= 0 || h <= 0 || len(canvasPx) < need {
 		return
 	}
 	scale := effectiveScale(dpi, scalePercent)
@@ -937,50 +1158,23 @@ func renderMainCardPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scale
 		fScale = scale
 	}
 
-	drawGlassCard(canvasPx, int(w), int(h), 9.0*scale, math.Max(1.0, 1.0*scale), th)
-
-	labelPx := int32(math.Round(11.8 * fScale))
-	if labelPx < 10 {
-		labelPx = 10
-	}
-	valuePx := int32(math.Round(12.2 * fScale))
-	if valuePx < 10 {
-		valuePx = 10
-	}
-	speedPx := int32(math.Round(11.5 * fScale))
-	if speedPx < 10 {
-		speedPx = 10
+	if len(cachedBg) == need {
+		copy(canvasPx[:need], cachedBg)
+	} else {
+		drawGlassCard(canvasPx, int(w), int(h), 9.0*scale, math.Max(1.0, 1.0*scale), th)
 	}
 
-	labelFont := makeFont(labelPx, fwSemiBold, "Microsoft YaHei UI")
-	if labelFont == 0 {
-		labelFont = makeFont(labelPx, fwSemiBold, "Segoe UI")
+	var ownFonts mainFontSet
+	if fonts == nil {
+		ownFonts.ensure(dpi, scalePercent, fontScalePercent)
+		defer ownFonts.Destroy()
+		fonts = &ownFonts
+	} else {
+		fonts.ensure(dpi, scalePercent, fontScalePercent)
 	}
-	defer func() {
-		if labelFont != 0 {
-			_, _, _ = procDeleteObject.Call(labelFont)
-		}
-	}()
-
-	valueFont := makeFont(valuePx, fwBold, "Segoe UI")
-	if valueFont == 0 {
-		valueFont = makeFont(valuePx, fwBold, "Microsoft YaHei UI")
-	}
-	defer func() {
-		if valueFont != 0 {
-			_, _, _ = procDeleteObject.Call(valueFont)
-		}
-	}()
-
-	speedFont := makeFont(speedPx, fwSemiBold, "Segoe UI")
-	if speedFont == 0 {
-		speedFont = makeFont(speedPx, fwSemiBold, "Microsoft YaHei UI")
-	}
-	defer func() {
-		if speedFont != 0 {
-			_, _, _ = procDeleteObject.Call(speedFont)
-		}
-	}()
+	labelFont := fonts.labelFont
+	valueFont := fonts.valueFont
+	speedFont := fonts.speedFont
 
 	lay := computeMainCardLayout(w, h, dpi, scalePercent)
 	pillInsetY := int32(math.Round(1.0 * scale))
@@ -1111,37 +1305,31 @@ func renderMainCardPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scale
 }
 
 func renderWindow(hwnd uintptr, w, h int32, dpi uint32, scalePercent, fontScalePercent int, themeID string, m Metrics, opacity uint8, hoverRow, activeRow int) error {
+	var surf layeredSurface
+	defer surf.Destroy()
+	var fonts mainFontSet
+	defer fonts.Destroy()
+	return renderWindowCached(&surf, &fonts, hwnd, w, h, dpi, scalePercent, fontScalePercent, themeID, m, opacity, hoverRow, activeRow)
+}
+
+func renderWindowCached(surf *layeredSurface, fonts *mainFontSet, hwnd uintptr, w, h int32, dpi uint32, scalePercent, fontScalePercent int, themeID string, m Metrics, opacity uint8, hoverRow, activeRow int) error {
 	screenDC, _, _ := procGetDC.Call(0)
 	if screenDC == 0 {
 		return fmt.Errorf("GetDC failed")
 	}
 	defer procReleaseDC.Call(0, screenDC)
 
-	canvasDC, canvasBmp, canvasPx, err := createDIB(screenDC, w, h)
-	if err != nil {
+	if err := surf.ensure(screenDC, w, h); err != nil {
 		return err
 	}
-	defer procDeleteObject.Call(canvasBmp)
-	defer procDeleteDC.Call(canvasDC)
 
-	oldCanvasBmp, _, _ := procSelectObject.Call(canvasDC, canvasBmp)
-	defer procSelectObject.Call(canvasDC, oldCanvasBmp)
-
-	maskDC, maskBmp, maskPx, err := createDIB(screenDC, w, h)
-	if err != nil {
-		return err
+	scale := effectiveScale(dpi, scalePercent)
+	if scale <= 0 {
+		scale = 1.0
 	}
-	defer procDeleteObject.Call(maskBmp)
-	defer procDeleteDC.Call(maskDC)
-
-	oldMaskBmp, _, _ := procSelectObject.Call(maskDC, maskBmp)
-	defer procSelectObject.Call(maskDC, oldMaskBmp)
-
-	_, _, _ = procSetBkMode.Call(maskDC, transparent)
-	_, _, _ = procSetTextColor.Call(maskDC, 0x00FFFFFF)
-
 	th := GetTheme(themeID)
-	renderMainCardPixels(canvasPx, maskPx, w, h, dpi, scalePercent, fontScalePercent, th, m, hoverRow, activeRow, maskDC)
+	bgPx := surf.glassBackground(w, h, 9.0*scale, math.Max(1.0, 1.0*scale), th)
+	renderMainCardPixelsCached(surf.canvasPx, surf.maskPx, w, h, dpi, scalePercent, fontScalePercent, th, m, hoverRow, activeRow, surf.maskDC, bgPx, fonts)
 
 	srcPt := point{X: 0, Y: 0}
 	sz := sizeStruct{CX: w, CY: h}
@@ -1156,7 +1344,7 @@ func renderWindow(hwnd uintptr, w, h int32, dpi uint32, scalePercent, fontScaleP
 		screenDC,
 		0,
 		uintptr(unsafe.Pointer(&sz)),
-		canvasDC,
+		surf.canvasDC,
 		uintptr(unsafe.Pointer(&srcPt)),
 		0,
 		uintptr(unsafe.Pointer(&blend)),

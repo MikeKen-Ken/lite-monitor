@@ -231,3 +231,59 @@ func TestSampleNetworkTopLive(t *testing.T) {
 		t.Fatalf("expected at least 1 active network process locally")
 	}
 }
+
+func TestSleepGapGuardProcCPUAndNetTracker(t *testing.T) {
+	t0 := time.Now()
+	ps := NewProcSampler(nil)
+	raw0 := map[uint32]rawProcInfo{
+		100: {PID: 100, Name: "worker.exe", CreateTime: 1, KernelUser: 1000, MemBytes: 1024},
+	}
+	if _, primed := ps.sampleCPUTopAt(raw0, t0, 8); primed {
+		t.Fatalf("expected first sampleCPUTopAt to return primed=false")
+	}
+
+	t1 := t0.Add(1 * time.Second)
+	raw1 := map[uint32]rawProcInfo{
+		100: {PID: 100, Name: "worker.exe", CreateTime: 1, KernelUser: 1000 + 1_000_000, MemBytes: 1024},
+	}
+	entries, primed := ps.sampleCPUTopAt(raw1, t1, 8)
+	if !primed || len(entries) == 0 {
+		t.Fatalf("expected valid CPU top after 1s, primed=%v entries=%v", primed, entries)
+	}
+
+	// Simulate >15s sleep gap -> must re-prime and return primed=false.
+	tWake := t1.Round(0).Add(30 * time.Second)
+	raw2 := map[uint32]rawProcInfo{
+		100: {PID: 100, Name: "worker.exe", CreateTime: 1, KernelUser: 1000 + 50_000_000, MemBytes: 1024},
+	}
+	if got, primed := ps.sampleCPUTopAt(raw2, tWake, 8); primed || got != nil {
+		t.Fatalf("expected sleep-gap reset on ProcSampler, got primed=%v entries=%v", primed, got)
+	}
+
+	// NetSpeedTracker sleep-gap reset.
+	tr := NewNetSpeedTracker()
+	tr.addBytes(100, 1024, true, false)
+	if _, ok := tr.snapshotRatesAt(t0); ok {
+		t.Fatalf("expected initial snapshotRatesAt to prime (ok=false)")
+	}
+	tr.addBytes(100, 2048, true, false)
+	rates, ok := tr.snapshotRatesAt(t1)
+	if !ok || rates[100][0] != 2048 {
+		t.Fatalf("expected 1s ETW rate 2048, got ok=%v rates=%v", ok, rates)
+	}
+	tr.addBytes(100, 999999, true, false)
+	if r, ok := tr.snapshotRatesAt(t1.Round(0).Add(20 * time.Second)); ok || r != nil {
+		t.Fatalf("expected ETW sleep-gap reset (nil, false), got ok=%v r=%v", ok, r)
+	}
+}
+
+func TestDedicatedProcPDHQuery(t *testing.T) {
+	s := NewSampler()
+	defer s.Close()
+	if s.pdhReady && s.procPdhQuery == 0 {
+		t.Fatalf("expected dedicated procPdhQuery when PDH GPU is initialized")
+	}
+	if s.pdhReady && s.procPdhQuery == s.pdhQuery {
+		t.Fatalf("procPdhQuery must be separate from pdhQuery")
+	}
+}

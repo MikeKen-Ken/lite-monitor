@@ -1,6 +1,6 @@
 package main
 
-var AppVersion = "0.4.1"
+var AppVersion = "0.4.2"
 
 const (
 	RepoOwner     = "MikeKen-Ken"

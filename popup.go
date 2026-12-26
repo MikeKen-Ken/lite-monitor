@@ -319,8 +319,13 @@ type DetailPopup struct {
 	owner      uintptr
 	hwnd       uintptr
 	app        *App
+	dpi        uint32
 	sampler    *ProcSampler
 	netTracker *NetSpeedTracker
+	elevated   bool
+
+	surface layeredSurface
+	fonts   popupFontSet
 
 	cursorArrow uintptr
 	cursorHand  uintptr
@@ -346,11 +351,17 @@ type DetailPopup struct {
 func NewDetailPopup(app *App, sampler *Sampler) *DetailPopup {
 	arrow, _, _ := procLoadCursorW.Call(0, idcArrow)
 	hand, _, _ := procLoadCursorW.Call(0, idcHand)
+	dpi := getWindowDPI(app.hwnd)
+	if dpi == 0 {
+		dpi = app.dpi
+	}
 	d := &DetailPopup{
 		owner:        app.hwnd,
 		app:          app,
+		dpi:          dpi,
 		sampler:      NewProcSampler(sampler),
 		netTracker:   NewNetSpeedTracker(),
+		elevated:     IsProcessElevated(),
 		cursorArrow:  arrow,
 		cursorHand:   hand,
 		hoverProcRow: -1,
@@ -371,7 +382,7 @@ func NewDetailPopup(app *App, sampler *Sampler) *DetailPopup {
 	_, _, _ = procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 
 	exStyle := uint32(wsExLayered | wsExToolWindow | wsExTopmost)
-	w, h := popupScaledSize(app.dpi, app.cfg.ScalePercent, app.cfg.FontScalePercent)
+	w, h := popupScaledSize(dpi, app.cfg.ScalePercent, app.cfg.FontScalePercent)
 	hwnd, _, _ := procCreateWindowExW.Call(
 		uintptr(exStyle),
 		uintptr(unsafe.Pointer(clsName)),
@@ -382,6 +393,26 @@ func NewDetailPopup(app *App, sampler *Sampler) *DetailPopup {
 	)
 	d.hwnd = hwnd
 	return d
+}
+
+func (d *DetailPopup) currentDPI() uint32 {
+	if d == nil {
+		return 96
+	}
+	if d.owner != 0 {
+		dpi := getWindowDPI(d.owner)
+		if dpi > 0 {
+			d.dpi = dpi
+			return dpi
+		}
+	}
+	if d.dpi > 0 {
+		return d.dpi
+	}
+	if d.app != nil && d.app.dpi > 0 {
+		return d.app.dpi
+	}
+	return 96
 }
 
 func (d *DetailPopup) IsVisible() bool {
@@ -415,7 +446,7 @@ func (d *DetailPopup) syncNetTracker(wantActive bool) {
 	if d == nil || d.netTracker == nil {
 		return
 	}
-	if wantActive && IsProcessElevated() {
+	if wantActive && d.elevated {
 		d.netTracker.Start()
 	} else if d.netTracker.Active() {
 		d.netTracker.Stop()
@@ -519,6 +550,8 @@ func (d *DetailPopup) Destroy() {
 	d.Close()
 	d.wg.Wait()
 	d.syncNetTracker(false)
+	d.fonts.Destroy()
+	d.surface.Destroy()
 	if d.hwnd != 0 {
 		_, _, _ = procDestroyWindow.Call(d.hwnd)
 		d.hwnd = 0
@@ -582,14 +615,64 @@ func (d *DetailPopup) pollLoop(kind DetailKind, stopCh <-chan struct{}) {
 	}
 }
 
+func monitorWorkForPoint(x, y int32, monitors []MonitorSnapshot, fallback Rect) Rect {
+	for _, m := range monitors {
+		if rectContainsPoint(m.Bounds, x, y) {
+			return m.Work
+		}
+	}
+	if m, ok := primaryMonitor(monitors); ok {
+		return m.Work
+	}
+	return fallback
+}
+
+func resolvePopupWorkArea(mainRC Rect, monitors []MonitorSnapshot, fallbackWork Rect) Rect {
+	if len(monitors) > 0 {
+		if m, ok := findMonitorForRect(mainRC, monitors); ok {
+			return m.Work
+		}
+		cx := mainRC.Left + (mainRC.Right-mainRC.Left)/2
+		cy := mainRC.Top + (mainRC.Bottom-mainRC.Top)/2
+		return monitorWorkForPoint(cx, cy, monitors, fallbackWork)
+	}
+	return fallbackWork
+}
+
+func resolvePopupOwnerRect(rawRC Rect, rawOK bool, iconic bool, fallbackX, fallbackY, fallbackW, fallbackH int32) Rect {
+	if rawOK && IsValidWindowRect(rawRC, iconic) {
+		return rawRC
+	}
+	if fallbackW <= 0 {
+		fallbackW = baseWidth
+	}
+	if fallbackH <= 0 {
+		fallbackH = baseHeight
+	}
+	return Rect{
+		Left:   fallbackX,
+		Top:    fallbackY,
+		Right:  fallbackX + fallbackW,
+		Bottom: fallbackY + fallbackH,
+	}
+}
+
 func (d *DetailPopup) repositionAndPaint() {
 	if d == nil || d.hwnd == 0 || d.app == nil {
 		return
 	}
-	var mainRC Rect
-	_, _, _ = procGetWindowRect.Call(d.owner, uintptr(unsafe.Pointer(&mainRC)))
-	work := getWindowWorkArea(d.owner)
-	w, h := popupScaledSize(d.app.dpi, d.app.cfg.ScalePercent, d.app.cfg.FontScalePercent)
+	var rawRC Rect
+	r1, _, _ := procGetWindowRect.Call(d.owner, uintptr(unsafe.Pointer(&rawRC)))
+	mainRC := resolvePopupOwnerRect(
+		rawRC,
+		r1 != 0,
+		isIconic(d.owner),
+		d.app.cfg.X, d.app.cfg.Y, d.app.winW, d.app.winH,
+	)
+	monitors := enumMonitors()
+	work := resolvePopupWorkArea(mainRC, monitors, getWindowWorkArea(d.owner))
+	dpi := d.currentDPI()
+	w, h := popupScaledSize(dpi, d.app.cfg.ScalePercent, d.app.cfg.FontScalePercent)
 	x, y := PopupPlacement(mainRC, w, h, work, popupGapPx)
 	_, _, _ = procSetWindowPos.Call(
 		d.hwnd,
@@ -657,7 +740,7 @@ func (d *DetailPopup) paint(w, h int32) {
 		Entries:          entries,
 		NetEntries:       netEntries,
 		NetHasSpeed:      netHasSpeed,
-		Elevated:         IsProcessElevated(),
+		Elevated:         d.elevated,
 		Primed:           primed,
 		HoverTab:         d.hoverTab,
 		HoverClose:       d.hoverClose,
@@ -665,7 +748,8 @@ func (d *DetailPopup) paint(w, h int32) {
 		HoverFooter:      d.hoverFooter,
 		ScrollOffset:     scrollOff,
 	}
-	_ = renderPopup(d.hwnd, w, h, d.app.dpi, d.app.cfg.ScalePercent, st, d.app.cfg.Opacity)
+	dpi := d.currentDPI()
+	_ = renderPopupCached(&d.surface, &d.fonts, d.hwnd, w, h, dpi, d.app.cfg.ScalePercent, st, d.app.cfg.Opacity)
 }
 
 func pointInWindow(pt point, hwnd uintptr) bool {
@@ -674,7 +758,7 @@ func pointInWindow(pt point, hwnd uintptr) bool {
 	}
 	var rc Rect
 	r1, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
-	if r1 == 0 {
+	if r1 == 0 || !IsValidWindowRect(rc, isIconic(hwnd)) {
 		return false
 	}
 	return pt.X >= rc.Left && pt.X <= rc.Right && pt.Y >= rc.Top && pt.Y <= rc.Bottom
@@ -814,8 +898,18 @@ func popupWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
 	case wmPopupUpdated:
 		if d.IsVisible() {
-			w, h := popupScaledSize(d.app.dpi, d.app.cfg.ScalePercent, d.app.cfg.FontScalePercent)
+			dpi := d.currentDPI()
+			w, h := popupScaledSize(dpi, d.app.cfg.ScalePercent, d.app.cfg.FontScalePercent)
 			d.paint(w, h)
+		}
+		return 0
+
+	case wmDPIChanged:
+		// Ignore Windows suggested rect; re-anchor to owner window using owner DPI.
+		if d.IsVisible() {
+			d.repositionAndPaint()
+		} else {
+			_ = d.currentDPI()
 		}
 		return 0
 
@@ -862,7 +956,18 @@ func popupWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			d.scrollOffset = nextOff
 			d.mu.Unlock()
 			if nextOff != oldOff {
-				w, h := popupScaledSize(d.app.dpi, d.app.cfg.ScalePercent, d.app.cfg.FontScalePercent)
+				dpi := d.currentDPI()
+				sp := d.app.cfg.ScalePercent
+				w, h := popupScaledSize(dpi, sp, d.app.cfg.FontScalePercent)
+				var pt point
+				var rc Rect
+				r1, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+				r2, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
+				if r1 != 0 && r2 != 0 && IsValidWindowRect(rc, isIconic(hwnd)) {
+					d.hoverProcRow = PopupProcRowHitTest(pt.X-rc.Left, pt.Y-rc.Top, w, h, dpi, sp, d.snapshotRowCount())
+				} else {
+					d.hoverProcRow = -1
+				}
 				d.paint(w, h)
 			}
 		}
@@ -882,10 +987,11 @@ func popupWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 		lx := int32(int16(lParam & 0xFFFF))
 		ly := int32(int16((lParam >> 16) & 0xFFFF))
-		w, h := popupScaledSize(d.app.dpi, d.app.cfg.ScalePercent, d.app.cfg.FontScalePercent)
-		dpi, sp := d.app.dpi, d.app.cfg.ScalePercent
+		dpi := d.currentDPI()
+		sp := d.app.cfg.ScalePercent
+		w, h := popupScaledSize(dpi, sp, d.app.cfg.FontScalePercent)
 		kind := d.ActiveKind()
-		elevated := IsProcessElevated()
+		elevated := d.elevated
 
 		hClose := PopupCloseHitTest(lx, ly, w, h, dpi, sp)
 		hTab := PopupTabHitTest(lx, ly, w, h, dpi, sp)
@@ -909,7 +1015,8 @@ func popupWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	case wmMouseLeave:
 		d.trackingMouse = false
 		if d.clearHoverState() && d.IsVisible() {
-			w, h := popupScaledSize(d.app.dpi, d.app.cfg.ScalePercent, d.app.cfg.FontScalePercent)
+			dpi := d.currentDPI()
+			w, h := popupScaledSize(dpi, d.app.cfg.ScalePercent, d.app.cfg.FontScalePercent)
 			d.paint(w, h)
 		}
 		return 0
@@ -927,10 +1034,11 @@ func popupWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	case wmLButtonUp:
 		lx := int32(int16(lParam & 0xFFFF))
 		ly := int32(int16((lParam >> 16) & 0xFFFF))
-		w, h := popupScaledSize(d.app.dpi, d.app.cfg.ScalePercent, d.app.cfg.FontScalePercent)
-		dpi, sp := d.app.dpi, d.app.cfg.ScalePercent
+		dpi := d.currentDPI()
+		sp := d.app.cfg.ScalePercent
+		w, h := popupScaledSize(dpi, sp, d.app.cfg.FontScalePercent)
 		kind := d.ActiveKind()
-		elevated := IsProcessElevated()
+		elevated := d.elevated
 
 		if PopupCloseHitTest(lx, ly, w, h, dpi, sp) {
 			d.Close()
@@ -956,8 +1064,9 @@ func popupWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	case wmRButtonUp:
 		lx := int32(int16(lParam & 0xFFFF))
 		ly := int32(int16((lParam >> 16) & 0xFFFF))
-		w, h := popupScaledSize(d.app.dpi, d.app.cfg.ScalePercent, d.app.cfg.FontScalePercent)
-		rowIdx := PopupProcRowHitTest(lx, ly, w, h, d.app.dpi, d.app.cfg.ScalePercent, d.snapshotRowCount())
+		dpi := d.currentDPI()
+		w, h := popupScaledSize(dpi, d.app.cfg.ScalePercent, d.app.cfg.FontScalePercent)
+		rowIdx := PopupProcRowHitTest(lx, ly, w, h, dpi, d.app.cfg.ScalePercent, d.snapshotRowCount())
 		if rowIdx >= 0 {
 			d.showProcContextMenu(rowIdx)
 		}
@@ -1063,17 +1172,31 @@ func makeUIFont(px int32, weight int32, primary, fallback string) uintptr {
 	return f
 }
 
-// renderPopupPixels renders the complete 4-tab detail popup into canvasPx using maskDC/maskPx.
-func renderPopupPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePercent int, st PopupRenderState, maskDC uintptr) {
-	if w <= 0 || h <= 0 || len(canvasPx) < int(w)*int(h)*4 {
+type popupFontSet struct {
+	valid         bool
+	key           fontCacheKey
+	titleFont     uintptr
+	tabFont       uintptr
+	tabActiveFont uintptr
+	bigFont       uintptr
+	netValFont    uintptr
+	rowFont       uintptr
+	valFont       uintptr
+	smallFont     uintptr
+	hdrFont       uintptr
+}
+
+func (f *popupFontSet) ensure(dpi uint32, scalePercent, fontScalePercent int) {
+	key := fontCacheKey{dpi: dpi, scalePercent: scalePercent, fontScalePercent: fontScalePercent}
+	if f.valid && f.key == key {
 		return
 	}
-	th := GetTheme(st.ThemeID)
-	isLight := th.ID == ThemeLight
-	lay := computePopupLayout(w, h, dpi, scalePercent)
-	scale := lay.scale
-	s := func(v float64) int32 { return int32(math.Round(v * scale)) }
-	fScale := effectiveFontScale(dpi, scalePercent, st.FontScalePercent)
+	f.Destroy()
+	scale := effectiveScale(dpi, scalePercent)
+	if scale <= 0 {
+		scale = 1.0
+	}
+	fScale := effectiveFontScale(dpi, scalePercent, fontScalePercent)
 	maxF := scale * 1.24
 	if fScale > maxF {
 		fScale = maxF
@@ -1085,23 +1208,75 @@ func renderPopupPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePer
 		}
 		return px
 	}
+	f.titleFont = makeUIFont(fs(12.5), fwBold, "Microsoft YaHei UI", "Segoe UI")
+	f.tabFont = makeUIFont(fs(11.0), fwSemiBold, "Microsoft YaHei UI", "Segoe UI")
+	f.tabActiveFont = makeUIFont(fs(11.0), fwBold, "Microsoft YaHei UI", "Segoe UI")
+	f.bigFont = makeUIFont(fs(21.5), fwBold, "Segoe UI", "Microsoft YaHei UI")
+	f.netValFont = makeUIFont(fs(12.0), fwBold, "Segoe UI", "Microsoft YaHei UI")
+	f.rowFont = makeUIFont(fs(11.0), fwSemiBold, "Microsoft YaHei UI", "Segoe UI")
+	f.valFont = makeUIFont(fs(10.8), fwBold, "Segoe UI", "Microsoft YaHei UI")
+	f.smallFont = makeUIFont(fs(9.8), fwSemiBold, "Microsoft YaHei UI", "Segoe UI")
+	f.hdrFont = makeUIFont(fs(9.5), fwSemiBold, "Microsoft YaHei UI", "Segoe UI")
+	f.key = key
+	f.valid = true
+}
 
-	drawGlassCard(canvasPx, int(w), int(h), 12.0*scale, math.Max(1.0, 1.0*scale), th)
-
-	titleFont := makeUIFont(fs(12.5), fwBold, "Microsoft YaHei UI", "Segoe UI")
-	tabFont := makeUIFont(fs(11.0), fwSemiBold, "Microsoft YaHei UI", "Segoe UI")
-	tabActiveFont := makeUIFont(fs(11.0), fwBold, "Microsoft YaHei UI", "Segoe UI")
-	bigFont := makeUIFont(fs(21.5), fwBold, "Segoe UI", "Microsoft YaHei UI")
-	netValFont := makeUIFont(fs(12.0), fwBold, "Segoe UI", "Microsoft YaHei UI")
-	rowFont := makeUIFont(fs(11.0), fwSemiBold, "Microsoft YaHei UI", "Segoe UI")
-	valFont := makeUIFont(fs(10.8), fwBold, "Segoe UI", "Microsoft YaHei UI")
-	smallFont := makeUIFont(fs(9.8), fwSemiBold, "Microsoft YaHei UI", "Segoe UI")
-	hdrFont := makeUIFont(fs(9.5), fwSemiBold, "Microsoft YaHei UI", "Segoe UI")
-	for _, f := range []uintptr{titleFont, tabFont, tabActiveFont, bigFont, netValFont, rowFont, valFont, smallFont, hdrFont} {
-		if f != 0 {
-			defer procDeleteObject.Call(f)
+func (f *popupFontSet) Destroy() {
+	if f == nil {
+		return
+	}
+	for _, h := range []*uintptr{
+		&f.titleFont, &f.tabFont, &f.tabActiveFont,
+		&f.bigFont, &f.netValFont, &f.rowFont,
+		&f.valFont, &f.smallFont, &f.hdrFont,
+	} {
+		if *h != 0 {
+			_, _, _ = procDeleteObject.Call(*h)
+			*h = 0
 		}
 	}
+	f.valid = false
+}
+
+// renderPopupPixels renders the complete 4-tab detail popup into canvasPx using maskDC/maskPx.
+func renderPopupPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePercent int, st PopupRenderState, maskDC uintptr) {
+	renderPopupPixelsCached(canvasPx, maskPx, w, h, dpi, scalePercent, st, maskDC, nil, nil)
+}
+
+func renderPopupPixelsCached(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePercent int, st PopupRenderState, maskDC uintptr, cachedBg []byte, fonts *popupFontSet) {
+	need := int(w) * int(h) * 4
+	if w <= 0 || h <= 0 || len(canvasPx) < need {
+		return
+	}
+	th := GetTheme(st.ThemeID)
+	isLight := th.ID == ThemeLight
+	lay := computePopupLayout(w, h, dpi, scalePercent)
+	scale := lay.scale
+	s := func(v float64) int32 { return int32(math.Round(v * scale)) }
+
+	if len(cachedBg) == need {
+		copy(canvasPx[:need], cachedBg)
+	} else {
+		drawGlassCard(canvasPx, int(w), int(h), 12.0*scale, math.Max(1.0, 1.0*scale), th)
+	}
+
+	var ownFonts popupFontSet
+	if fonts == nil {
+		ownFonts.ensure(dpi, scalePercent, st.FontScalePercent)
+		defer ownFonts.Destroy()
+		fonts = &ownFonts
+	} else {
+		fonts.ensure(dpi, scalePercent, st.FontScalePercent)
+	}
+	titleFont := fonts.titleFont
+	tabFont := fonts.tabFont
+	tabActiveFont := fonts.tabActiveFont
+	bigFont := fonts.bigFont
+	netValFont := fonts.netValFont
+	rowFont := fonts.rowFont
+	valFont := fonts.valFont
+	smallFont := fonts.smallFont
+	hdrFont := fonts.hdrFont
 
 	// 1. Header bar
 	dotSize := s(6)
@@ -1564,34 +1739,31 @@ func renderPopupPixels(canvasPx, maskPx []byte, w, h int32, dpi uint32, scalePer
 }
 
 func renderPopup(hwnd uintptr, w, h int32, dpi uint32, scalePercent int, st PopupRenderState, opacity uint8) error {
+	var surf layeredSurface
+	defer surf.Destroy()
+	var fonts popupFontSet
+	defer fonts.Destroy()
+	return renderPopupCached(&surf, &fonts, hwnd, w, h, dpi, scalePercent, st, opacity)
+}
+
+func renderPopupCached(surf *layeredSurface, fonts *popupFontSet, hwnd uintptr, w, h int32, dpi uint32, scalePercent int, st PopupRenderState, opacity uint8) error {
 	screenDC, _, _ := procGetDC.Call(0)
 	if screenDC == 0 {
 		return fmt.Errorf("GetDC failed")
 	}
 	defer procReleaseDC.Call(0, screenDC)
 
-	canvasDC, canvasBmp, canvasPx, err := createDIB(screenDC, w, h)
-	if err != nil {
+	if err := surf.ensure(screenDC, w, h); err != nil {
 		return err
 	}
-	defer procDeleteObject.Call(canvasBmp)
-	defer procDeleteDC.Call(canvasDC)
-	oldCanvasBmp, _, _ := procSelectObject.Call(canvasDC, canvasBmp)
-	defer procSelectObject.Call(canvasDC, oldCanvasBmp)
 
-	maskDC, maskBmp, maskPx, err := createDIB(screenDC, w, h)
-	if err != nil {
-		return err
+	th := GetTheme(st.ThemeID)
+	scale := effectiveScale(dpi, scalePercent)
+	if scale <= 0 {
+		scale = 1.0
 	}
-	defer procDeleteObject.Call(maskBmp)
-	defer procDeleteDC.Call(maskDC)
-	oldMaskBmp, _, _ := procSelectObject.Call(maskDC, maskBmp)
-	defer procSelectObject.Call(maskDC, oldMaskBmp)
-
-	_, _, _ = procSetBkMode.Call(maskDC, transparent)
-	_, _, _ = procSetTextColor.Call(maskDC, 0x00FFFFFF)
-
-	renderPopupPixels(canvasPx, maskPx, w, h, dpi, scalePercent, st, maskDC)
+	bgPx := surf.glassBackground(w, h, 12.0*scale, math.Max(1.0, 1.0*scale), th)
+	renderPopupPixelsCached(surf.canvasPx, surf.maskPx, w, h, dpi, scalePercent, st, surf.maskDC, bgPx, fonts)
 
 	srcPt := point{X: 0, Y: 0}
 	sz := sizeStruct{CX: w, CY: h}
@@ -1606,7 +1778,7 @@ func renderPopup(hwnd uintptr, w, h int32, dpi uint32, scalePercent int, st Popu
 		screenDC,
 		0,
 		uintptr(unsafe.Pointer(&sz)),
-		canvasDC,
+		surf.canvasDC,
 		uintptr(unsafe.Pointer(&srcPt)),
 		0,
 		uintptr(unsafe.Pointer(&blend)),

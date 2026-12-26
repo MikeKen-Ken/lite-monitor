@@ -390,15 +390,19 @@ func (s *Sampler) SampleProcessGPU() (map[uint32]int, bool) {
 		}
 	}
 
-	// Fallback: PDH GPU Engine array (if initialized).
-	if s.pdhReady && s.pdhPrimed {
-		r1, _, _ := s.pdhCollect.Call(s.pdhQuery)
+	// Fallback: dedicated PDH GPU Engine array (if initialized).
+	if s.pdhReady && s.procPdhQuery != 0 {
+		r1, _, _ := s.pdhCollect.Call(s.procPdhQuery)
 		if r1 != 0 {
+			return nil, false
+		}
+		if !s.procPdhPrimed {
+			s.procPdhPrimed = true
 			return nil, false
 		}
 		var bufSize, itemCount uint32
 		r1, _, _ = s.pdhGetArray.Call(
-			s.pdhCounter,
+			s.procPdhCounter,
 			pdhFmtDouble,
 			uintptr(unsafe.Pointer(&bufSize)),
 			uintptr(unsafe.Pointer(&itemCount)),
@@ -407,22 +411,22 @@ func (s *Sampler) SampleProcessGPU() (map[uint32]int, bool) {
 		if r1 != pdhMoreData || bufSize == 0 {
 			return nil, false
 		}
-		if uint32(cap(s.pdhBuf)) < bufSize {
-			s.pdhBuf = make([]byte, bufSize)
+		if uint32(cap(s.procPdhBuf)) < bufSize {
+			s.procPdhBuf = make([]byte, bufSize)
 		} else {
-			s.pdhBuf = s.pdhBuf[:bufSize]
+			s.procPdhBuf = s.procPdhBuf[:bufSize]
 		}
 		r1, _, _ = s.pdhGetArray.Call(
-			s.pdhCounter,
+			s.procPdhCounter,
 			pdhFmtDouble,
 			uintptr(unsafe.Pointer(&bufSize)),
 			uintptr(unsafe.Pointer(&itemCount)),
-			uintptr(unsafe.Pointer(&s.pdhBuf[0])),
+			uintptr(unsafe.Pointer(&s.procPdhBuf[0])),
 		)
 		if r1 != 0 || itemCount == 0 {
 			return nil, false
 		}
-		items := unsafe.Slice((*pdhFmtCounterValueItemW)(unsafe.Pointer(&s.pdhBuf[0])), int(itemCount))
+		items := unsafe.Slice((*pdhFmtCounterValueItemW)(unsafe.Pointer(&s.procPdhBuf[0])), int(itemCount))
 		sums := make(map[uint32]float64, 16)
 		for _, it := range items {
 			if it.FmtValue.CStatus != pdhCstatusValid && it.FmtValue.CStatus != pdhCstatusNewData {
@@ -523,44 +527,7 @@ func (ps *ProcSampler) SampleTop(kind DetailKind, limit int) ([]ProcEntry, bool)
 		return AggregateProcesses(items, DetailMem, limit), true
 
 	case DetailCPU:
-		now := time.Now()
-		ps.mu.Lock()
-		prev := ps.prevCPU
-		prevAt := ps.prevAt
-		ps.prevCPU = raw
-		ps.prevAt = now
-		ps.mu.Unlock()
-
-		if prev == nil || prevAt.IsZero() {
-			return nil, false
-		}
-		dtTicks := float64(now.Sub(prevAt).Nanoseconds()/100) * float64(runtime.NumCPU())
-		if dtTicks <= 0 {
-			return nil, false
-		}
-		items := make([]ProcEntry, 0, len(raw))
-		for pid, cur := range raw {
-			old, ok := prev[pid]
-			if !ok || old.CreateTime != cur.CreateTime {
-				continue
-			}
-			delta := cur.KernelUser - old.KernelUser
-			if delta <= 0 {
-				continue
-			}
-			pct := float64(delta) * 100.0 / dtTicks
-			if pct > 100 {
-				pct = 100
-			}
-			items = append(items, ProcEntry{
-				Name:      cur.Name,
-				Count:     1,
-				CPUPct:    pct,
-				MemBytes:  cur.MemBytes,
-				SamplePID: cur.PID,
-			})
-		}
-		return AggregateProcesses(items, DetailCPU, limit), true
+		return ps.sampleCPUTopAt(raw, time.Now(), limit)
 
 	case DetailGPU:
 		if ps.sampler == nil {
@@ -593,4 +560,44 @@ func (ps *ProcSampler) SampleTop(kind DetailKind, limit int) ([]ProcEntry, bool)
 	}
 
 	return nil, true
+}
+
+func (ps *ProcSampler) sampleCPUTopAt(raw map[uint32]rawProcInfo, now time.Time, limit int) ([]ProcEntry, bool) {
+	ps.mu.Lock()
+	prev := ps.prevCPU
+	prevAt := ps.prevAt
+	ps.prevCPU = raw
+	ps.prevAt = now
+	ps.mu.Unlock()
+
+	if prev == nil || prevAt.IsZero() || isSleepGapOrClockJump(prevAt, now) {
+		return nil, false
+	}
+	dtTicks := float64(now.Sub(prevAt).Nanoseconds()/100) * float64(runtime.NumCPU())
+	if dtTicks <= 0 {
+		return nil, false
+	}
+	items := make([]ProcEntry, 0, len(raw))
+	for pid, cur := range raw {
+		old, ok := prev[pid]
+		if !ok || old.CreateTime != cur.CreateTime {
+			continue
+		}
+		delta := cur.KernelUser - old.KernelUser
+		if delta <= 0 {
+			continue
+		}
+		pct := float64(delta) * 100.0 / dtTicks
+		if pct > 100 {
+			pct = 100
+		}
+		items = append(items, ProcEntry{
+			Name:      cur.Name,
+			Count:     1,
+			CPUPct:    pct,
+			MemBytes:  cur.MemBytes,
+			SamplePID: cur.PID,
+		})
+	}
+	return AggregateProcesses(items, DetailCPU, limit), true
 }

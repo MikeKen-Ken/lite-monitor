@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -27,11 +28,12 @@ const (
 	tpmReturnCmd   = 0x0100
 	tpmNonotify    = 0x0080
 
-	cmdAlwaysOnTop  = 1001
-	cmdLocked       = 1002
-	cmdClickThrough = 1003
-	cmdSnapToEdge   = 1004
-	cmdOpacity100   = 1010
+	cmdAlwaysOnTop      = 1001
+	cmdLocked           = 1002
+	cmdClickThrough     = 1003
+	cmdSnapToEdge       = 1004
+	cmdHideOnFullscreen = 1005
+	cmdOpacity100       = 1010
 	cmdOpacity90    = 1011
 	cmdOpacity80    = 1012
 	cmdOpacity65    = 1013
@@ -52,6 +54,10 @@ const (
 	cmdThemeSlate    = 1041
 	cmdThemeMidnight = 1042
 	cmdThemeLight    = 1043
+	cmdPoll500       = 1060
+	cmdPoll1000      = 1061
+	cmdPoll2000      = 1062
+	cmdPoll5000      = 1063
 	cmdTaskMgr       = 1020
 	cmdResetPos     = 1021
 	cmdAutoStart    = 1022
@@ -102,9 +108,11 @@ var (
 )
 
 type TrayManager struct {
-	hwnd  uintptr
-	hIcon uintptr
-	added bool
+	hwnd           uintptr
+	hIcon          uintptr
+	added          bool
+	lastTip        string
+	lastAddAttempt time.Time
 }
 
 func createTrayIcon() (uintptr, error) {
@@ -168,6 +176,7 @@ func (t *TrayManager) Add(tip string) {
 	if t == nil {
 		return
 	}
+	t.lastAddAttempt = time.Now()
 	var nid notifyIconDataW
 	nid.CbSize = uint32(unsafe.Sizeof(nid))
 	nid.HWnd = t.hwnd
@@ -180,10 +189,24 @@ func (t *TrayManager) Add(tip string) {
 	}
 	r1, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
 	t.added = (r1 != 0)
+	if t.added {
+		t.lastTip = tip
+	} else {
+		t.lastTip = ""
+	}
 }
 
 func (t *TrayManager) UpdateTip(tip string) {
-	if t == nil || !t.added {
+	if t == nil {
+		return
+	}
+	if !t.added {
+		if t.lastAddAttempt.IsZero() || time.Since(t.lastAddAttempt) >= 10*time.Second {
+			t.Add(tip)
+		}
+		return
+	}
+	if tip == t.lastTip {
 		return
 	}
 	var nid notifyIconDataW
@@ -194,7 +217,10 @@ func (t *TrayManager) UpdateTip(tip string) {
 	if tipUTF16, err := syscall.UTF16FromString(tip); err == nil {
 		copy(nid.SzTip[:len(nid.SzTip)-1], tipUTF16)
 	}
-	_, _, _ = procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+	r1, _, _ := procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+	if r1 != 0 {
+		t.lastTip = tip
+	}
 }
 
 func (t *TrayManager) Remove() {
@@ -208,6 +234,7 @@ func (t *TrayManager) Remove() {
 		nid.UID = 1
 		_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
 		t.added = false
+		t.lastTip = ""
 	}
 	if t.hIcon != 0 {
 		_, _, _ = procDestroyIcon.Call(t.hIcon)
@@ -215,16 +242,17 @@ func (t *TrayManager) Remove() {
 	}
 }
 
-func appendMenuItem(menu uintptr, flags uint32, id uintptr, text string) {
+func appendMenuItem(menu uintptr, flags uint32, id uintptr, text string) bool {
 	if flags == mfSeparator {
-		_, _, _ = procAppendMenuW.Call(menu, mfSeparator, 0, 0)
-		return
+		r1, _, _ := procAppendMenuW.Call(menu, mfSeparator, 0, 0)
+		return r1 != 0
 	}
 	p, err := syscall.UTF16PtrFromString(text)
 	if err != nil {
-		return
+		return false
 	}
-	_, _, _ = procAppendMenuW.Call(menu, uintptr(flags), id, uintptr(unsafe.Pointer(p)))
+	r1, _, _ := procAppendMenuW.Call(menu, uintptr(flags), id, uintptr(unsafe.Pointer(p)))
+	return r1 != 0
 }
 
 func checkedFlag(on bool) uint32 {
@@ -243,7 +271,6 @@ func (t *TrayManager) ShowMenu(hwnd uintptr, cfg Config, pendingUpdateTag string
 
 	sub, _, _ := procCreatePopupMenu.Call()
 	if sub != 0 {
-		defer procDestroyMenu.Call(sub)
 		appendMenuItem(sub, checkedFlag(cfg.Opacity >= 245), cmdOpacity100, "100%（不透明）")
 		appendMenuItem(sub, checkedFlag(cfg.Opacity >= 218 && cfg.Opacity < 245), cmdOpacity90, "90%（默认推荐）")
 		appendMenuItem(sub, checkedFlag(cfg.Opacity >= 190 && cfg.Opacity < 218), cmdOpacity80, "80%")
@@ -253,7 +280,6 @@ func (t *TrayManager) ShowMenu(hwnd uintptr, cfg Config, pendingUpdateTag string
 
 	scaleSub, _, _ := procCreatePopupMenu.Call()
 	if scaleSub != 0 {
-		defer procDestroyMenu.Call(scaleSub)
 		sp := NormalizeScalePercent(cfg.ScalePercent)
 		presets := []struct {
 			id      uintptr
@@ -283,7 +309,6 @@ func (t *TrayManager) ShowMenu(hwnd uintptr, cfg Config, pendingUpdateTag string
 
 	fontSub, _, _ := procCreatePopupMenu.Call()
 	if fontSub != 0 {
-		defer procDestroyMenu.Call(fontSub)
 		fp := NormalizeFontScalePercent(cfg.FontScalePercent)
 		fontPresets := []struct {
 			id      uintptr
@@ -311,7 +336,6 @@ func (t *TrayManager) ShowMenu(hwnd uintptr, cfg Config, pendingUpdateTag string
 
 	themeSub, _, _ := procCreatePopupMenu.Call()
 	if themeSub != 0 {
-		defer procDestroyMenu.Call(themeSub)
 		curTheme := NormalizeThemeID(cfg.Theme)
 		appendMenuItem(themeSub, checkedFlag(curTheme == "obsidian"), cmdThemeObsidian, "深邃玻璃（默认）")
 		appendMenuItem(themeSub, checkedFlag(curTheme == "slate"), cmdThemeSlate, "经典灰卡")
@@ -319,21 +343,61 @@ func (t *TrayManager) ShowMenu(hwnd uintptr, cfg Config, pendingUpdateTag string
 		appendMenuItem(themeSub, checkedFlag(curTheme == "light"), cmdThemeLight, "浅色磨砂")
 	}
 
+	pollSub, _, _ := procCreatePopupMenu.Call()
+	if pollSub != 0 {
+		pm := NormalizePollIntervalMs(cfg.PollIntervalMs)
+		pollPresets := []struct {
+			id    uintptr
+			ms    int
+			label string
+		}{
+			{cmdPoll500, 500, "0.5 秒（高频）"},
+			{cmdPoll1000, 1000, "1 秒（默认）"},
+			{cmdPoll2000, 2000, "2 秒（省电）"},
+			{cmdPoll5000, 5000, "5 秒（极省电）"},
+		}
+		matchedPoll := false
+		for _, p := range pollPresets {
+			if pm == p.ms {
+				matchedPoll = true
+			}
+			appendMenuItem(pollSub, checkedFlag(pm == p.ms), p.id, p.label)
+		}
+		if !matchedPoll {
+			appendMenuItem(pollSub, mfSeparator, 0, "")
+			appendMenuItem(pollSub, mfString|mfChecked, 0, fmt.Sprintf("当前自定义 (%dms)", pm))
+		}
+	}
+
 	appendMenuItem(menu, checkedFlag(cfg.AlwaysOnTop), cmdAlwaysOnTop, "总在最前")
 	appendMenuItem(menu, checkedFlag(cfg.Locked), cmdLocked, "锁定位置")
 	appendMenuItem(menu, checkedFlag(cfg.ClickThrough), cmdClickThrough, "鼠标穿透")
 	appendMenuItem(menu, checkedFlag(cfg.SnapToEdge), cmdSnapToEdge, "贴边吸附")
+	appendMenuItem(menu, checkedFlag(cfg.HideOnFullscreen), cmdHideOnFullscreen, "全屏自动隐藏")
 	if sub != 0 {
-		appendMenuItem(menu, mfPopup, sub, "透明度")
+		if !appendMenuItem(menu, mfPopup, sub, "透明度") {
+			_, _, _ = procDestroyMenu.Call(sub)
+		}
 	}
 	if scaleSub != 0 {
-		appendMenuItem(menu, mfPopup, scaleSub, "大小")
+		if !appendMenuItem(menu, mfPopup, scaleSub, "大小") {
+			_, _, _ = procDestroyMenu.Call(scaleSub)
+		}
 	}
 	if fontSub != 0 {
-		appendMenuItem(menu, mfPopup, fontSub, "字体大小")
+		if !appendMenuItem(menu, mfPopup, fontSub, "字体大小") {
+			_, _, _ = procDestroyMenu.Call(fontSub)
+		}
 	}
 	if themeSub != 0 {
-		appendMenuItem(menu, mfPopup, themeSub, "主题")
+		if !appendMenuItem(menu, mfPopup, themeSub, "主题") {
+			_, _, _ = procDestroyMenu.Call(themeSub)
+		}
+	}
+	if pollSub != 0 {
+		if !appendMenuItem(menu, mfPopup, pollSub, "刷新频率") {
+			_, _, _ = procDestroyMenu.Call(pollSub)
+		}
 	}
 	appendMenuItem(menu, mfSeparator, 0, "")
 	appendMenuItem(menu, mfString, cmdTaskMgr, "打开任务管理器")

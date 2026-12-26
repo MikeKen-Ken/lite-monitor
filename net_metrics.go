@@ -551,6 +551,9 @@ func getETWEventCallback() uintptr {
 			if tracker == nil {
 				return 0
 			}
+			if curGen := tracker.activeGen.Load(); curGen == 0 || rec.UserContext != uintptr(curGen) {
+				return 0
+			}
 			if rec.UserData == nil || rec.UserDataLength < 8 {
 				return 0
 			}
@@ -611,6 +614,8 @@ func makeKernelTraceProps() []byte {
 type NetSpeedTracker struct {
 	mu            sync.Mutex
 	active        atomic.Bool
+	activeGen     atomic.Uint64
+	nextGen       uint64
 	sessionHandle uintptr
 	traceHandle   uintptr
 	doneCh        chan struct{}
@@ -646,15 +651,19 @@ func (t *NetSpeedTracker) addBytes(pid uint32, size uint64, isSend, isRecv bool)
 }
 
 func (t *NetSpeedTracker) snapshotRates() (map[uint32][2]uint64, bool) {
-	now := time.Now()
+	return t.snapshotRatesAt(time.Now())
+}
+
+func (t *NetSpeedTracker) snapshotRatesAt(now time.Time) (map[uint32][2]uint64, bool) {
 	t.dataMu.Lock()
 	defer t.dataMu.Unlock()
 
-	if t.prevAt.IsZero() {
+	if t.prevAt.IsZero() || isSleepGapOrClockJump(t.prevAt, now) {
 		t.prevAt = now
 		for pid, v := range t.totals {
 			t.prev[pid] = v
 		}
+		t.lastRates = nil
 		return nil, false
 	}
 
@@ -725,10 +734,14 @@ func (t *NetSpeedTracker) Start() bool {
 		return false
 	}
 
+	t.nextGen++
+	gen := t.nextGen
+
 	var logFile eventTraceLogfileW
 	logFile.LoggerName = namePtr
 	logFile.ProcessTraceMode = processTraceModeRealTime | processTraceModeEventRec
 	logFile.EventRecordCallback = getETWEventCallback()
+	logFile.Context = uintptr(gen)
 
 	traceHandle, _, _ := procOpenTraceW.Call(uintptr(unsafe.Pointer(&logFile)))
 	if traceHandle == 0 || traceHandle == invalidProcessTraceHandle {
@@ -753,6 +766,7 @@ func (t *NetSpeedTracker) Start() bool {
 	t.traceHandle = traceHandle
 	done := make(chan struct{})
 	t.doneCh = done
+	t.activeGen.Store(gen)
 	activeNetTracker.Store(t)
 	t.active.Store(true)
 
@@ -765,7 +779,32 @@ func (t *NetSpeedTracker) Start() bool {
 	return true
 }
 
-// Stop shuts down the ETW session and blocks until the ProcessTrace goroutine exits.
+const etwStopTimeout = 2 * time.Second
+
+func waitChanWithTimeout(done <-chan struct{}, timeout time.Duration) bool {
+	if done == nil {
+		return true
+	}
+	if timeout <= 0 {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// Stop shuts down the ETW session and waits up to etwStopTimeout for the ProcessTrace
+// goroutine to exit so UI interactions never hang indefinitely if ETW stalls.
 func (t *NetSpeedTracker) Stop() {
 	t.mu.Lock()
 	if !t.active.Load() {
@@ -778,9 +817,9 @@ func (t *NetSpeedTracker) Stop() {
 	t.sessionHandle = 0
 	t.traceHandle = 0
 	t.doneCh = nil
+	t.activeGen.Store(0)
 	t.active.Store(false)
 	activeNetTracker.CompareAndSwap(t, nil)
-	t.mu.Unlock()
 
 	if namePtr, err := syscall.UTF16PtrFromString(kernelLoggerName); err == nil {
 		stopProps := makeKernelTraceProps()
@@ -794,7 +833,7 @@ func (t *NetSpeedTracker) Stop() {
 	if traceHandle != 0 && traceHandle != invalidProcessTraceHandle {
 		_, _, _ = procCloseTrace.Call(traceHandle)
 	}
-	if done != nil {
-		<-done
-	}
+	t.mu.Unlock()
+
+	_ = waitChanWithTimeout(done, etwStopTimeout)
 }

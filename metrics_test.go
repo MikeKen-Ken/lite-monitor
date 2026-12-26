@@ -262,3 +262,37 @@ func TestHistoryRingBuffer(t *testing.T) {
 		t.Fatalf("History() returned aliased slice; got %d, want 5", got)
 	}
 }
+
+func TestSleepGapGuardNetworkRates(t *testing.T) {
+	t0 := time.Now()
+	s := &Sampler{}
+
+	// Prime baseline.
+	if up, down := s.computeNetworkRates(1000, 2000, t0); up != 0 || down != 0 {
+		t.Fatalf("expected 0,0 on prime, got %d,%d", up, down)
+	}
+
+	// Normal 1s interval: +1000 down, +500 up -> 500 up, 1000 down.
+	t1 := t0.Add(1 * time.Second)
+	if up, down := s.computeNetworkRates(2000, 2500, t1); up != 500 || down != 1000 {
+		t.Fatalf("normal 1s rate = (%d,%d), want (500,1000)", up, down)
+	}
+
+	// Simulate sleep gap via wall-clock > 15s (monotonic stripped via Round(0)).
+	tWake := t1.Round(0).Add(25 * time.Second)
+	if up, down := s.computeNetworkRates(500000, 600000, tWake); up != 0 || down != 0 {
+		t.Fatalf("expected sleep-gap reset to return (0,0), got (%d,%d)", up, down)
+	}
+
+	// Next normal 1s sample after re-priming computes accurate rate from new baseline.
+	t2 := tWake.Add(1 * time.Second)
+	if up, down := s.computeNetworkRates(502000, 601000, t2); up != 1000 || down != 2000 {
+		t.Fatalf("post-wake rate = (%d,%d), want (1000,2000)", up, down)
+	}
+
+	// Negative wall-clock jump also resets safely.
+	tBack := t2.Round(0).Add(-5 * time.Second)
+	if up, down := s.computeNetworkRates(503000, 602000, tBack); up != 0 || down != 0 {
+		t.Fatalf("expected backward clock jump reset (0,0), got (%d,%d)", up, down)
+	}
+}

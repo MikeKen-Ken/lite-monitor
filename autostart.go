@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -12,6 +14,7 @@ const (
 	keyQueryValue   = 0x0001
 	keySetValue     = 0x0002
 	regSZ           = 1
+	regExpandSZ     = 2
 	runKeyPath      = `Software\Microsoft\Windows\CurrentVersion\Run`
 	runValueName    = "LiteMonitor"
 )
@@ -24,6 +27,33 @@ var (
 	procRegSetValueExW   = modAdvapi32.NewProc("RegSetValueExW")
 	procRegDeleteValueW  = modAdvapi32.NewProc("RegDeleteValueW")
 )
+
+func parseAutoStartExePath(regVal string) string {
+	s := strings.TrimSpace(regVal)
+	if s == "" {
+		return ""
+	}
+	if s[0] == '"' {
+		end := strings.IndexByte(s[1:], '"')
+		if end >= 0 {
+			return strings.TrimSpace(s[1 : 1+end])
+		}
+		return strings.TrimSpace(s[1:])
+	}
+	if idx := strings.IndexAny(s, " \t"); idx >= 0 {
+		return s[:idx]
+	}
+	return s
+}
+
+func autoStartValueMatchesExe(regVal, curExe string) bool {
+	regExe := parseAutoStartExePath(regVal)
+	curExe = strings.TrimSpace(curExe)
+	if regExe == "" || curExe == "" {
+		return false
+	}
+	return strings.EqualFold(filepath.Clean(regExe), filepath.Clean(curExe))
+}
 
 func IsAutoStartEnabled() bool {
 	keyPtr, err := syscall.UTF16PtrFromString(runKeyPath)
@@ -47,16 +77,39 @@ func IsAutoStartEnabled() bool {
 	}
 	defer procRegCloseKey.Call(hKey)
 
+	var dataType uint32
 	var dataLen uint32
 	r1, _, _ = procRegQueryValueExW.Call(
 		hKey,
 		uintptr(unsafe.Pointer(namePtr)),
 		0,
-		0,
+		uintptr(unsafe.Pointer(&dataType)),
 		0,
 		uintptr(unsafe.Pointer(&dataLen)),
 	)
-	return r1 == 0 && dataLen > 0
+	if r1 != 0 || dataLen < 2 || (dataType != regSZ && dataType != regExpandSZ) {
+		return false
+	}
+
+	buf := make([]uint16, (dataLen+1)/2+1)
+	readLen := uint32(len(buf) * 2)
+	r1, _, _ = procRegQueryValueExW.Call(
+		hKey,
+		uintptr(unsafe.Pointer(namePtr)),
+		0,
+		uintptr(unsafe.Pointer(&dataType)),
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(unsafe.Pointer(&readLen)),
+	)
+	if r1 != 0 || readLen < 2 {
+		return false
+	}
+	regVal := syscall.UTF16ToString(buf[:readLen/2])
+	exe, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	return autoStartValueMatchesExe(regVal, exe)
 }
 
 func SetAutoStart(enabled bool) error {

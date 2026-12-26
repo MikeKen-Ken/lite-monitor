@@ -186,15 +186,63 @@ func CheckForUpdate(ctx context.Context, client *http.Client, currentVersion, re
 
 	ver := strings.TrimPrefix(strings.TrimPrefix(tag, "v"), "V")
 	assetName := fmt.Sprintf("LiteMonitor-%s-windows-amd64.exe", tag)
-	m := UpdateManifest{
-		TagName:     tag,
-		VersionName: ver,
-		Title:       "LiteMonitor " + tag,
-		HTMLURL:     fmt.Sprintf("%s/releases/tag/%s", base, tag),
-		AssetName:   assetName,
-		DownloadURL: fmt.Sprintf("%s/releases/download/%s/%s", base, tag, assetName),
+	downloadURL := fmt.Sprintf("%s/releases/download/%s/%s", base, tag, assetName)
+	hasUpdate := CompareSemVer(ver, currentVersion) > 0
+	expectedSha := ""
+	if hasUpdate {
+		expectedSha = fetchFallbackSha256(ctx, client, downloadURL+".sha256", currentVersion)
 	}
-	return m, CompareSemVer(m.VersionName, currentVersion) > 0, nil
+	m := UpdateManifest{
+		TagName:        tag,
+		VersionName:    ver,
+		Title:          "LiteMonitor " + tag,
+		HTMLURL:        fmt.Sprintf("%s/releases/tag/%s", base, tag),
+		AssetName:      assetName,
+		DownloadURL:    downloadURL,
+		ExpectedSha256: expectedSha,
+	}
+	return m, hasUpdate, nil
+}
+
+func parseSha256File(content string) string {
+	fields := strings.Fields(content)
+	if len(fields) == 0 {
+		return ""
+	}
+	tok := strings.TrimSpace(fields[0])
+	if len(tok) != 64 {
+		return ""
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return ""
+		}
+	}
+	return strings.ToLower(tok)
+}
+
+func fetchFallbackSha256(ctx context.Context, client *http.Client, shaURL, currentVersion string) string {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, shaURL, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("User-Agent", "LiteMonitor/"+currentVersion)
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return ""
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return ""
+	}
+	return parseSha256File(string(body))
 }
 
 // DownloadAndVerify streams downloadURL into a unique .part file in destDir, verifies its
@@ -285,6 +333,10 @@ func cleanupOldBinary() {
 	_ = os.Remove(exe + ".old")
 }
 
+func buildRestartCmd(exePath string) *exec.Cmd {
+	return exec.Command(exePath, "--relaunch")
+}
+
 // ApplyUpdateAndRestart replaces the running executable with newExePath (using the
 // Windows rename-while-running trick) and starts the updated binary.
 func ApplyUpdateAndRestart(newExePath string) error {
@@ -306,7 +358,7 @@ func ApplyUpdateAndRestart(newExePath string) error {
 		_ = os.Remove(newExePath)
 	}
 
-	cmd := exec.Command(curExe)
+	cmd := buildRestartCmd(curExe)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("启动新版本失败: %w", err)
 	}

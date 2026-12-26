@@ -327,3 +327,78 @@ func TestRenderPopupVisuals(t *testing.T) {
 	}
 	_ = fmt.Sprintf("rendered %d popup snapshots", len(cases))
 }
+
+func TestPopupMultiMonitorNegativeAndCrossDPI(t *testing.T) {
+	primary := MonitorSnapshot{
+		DeviceName: `\\.\DISPLAY1`,
+		Bounds:     Rect{Left: 0, Top: 0, Right: 1920, Bottom: 1080},
+		Work:       Rect{Left: 0, Top: 0, Right: 1920, Bottom: 1040},
+		DPI:        96,
+		Primary:    true,
+	}
+	leftNeg := MonitorSnapshot{
+		DeviceName: `\\.\DISPLAY2`,
+		Bounds:     Rect{Left: -2560, Top: 0, Right: 0, Bottom: 1440},
+		Work:       Rect{Left: -2560, Top: 0, Right: 0, Bottom: 1400},
+		DPI:        144,
+		Primary:    false,
+	}
+	monitors := []MonitorSnapshot{primary, leftNeg}
+
+	// Owner card on negative-coordinate secondary monitor (144 DPI).
+	w144, h144 := popupScaledSize(144, 100, 100)
+	mainRightDocked := Rect{Left: -220, Top: 300, Right: -8, Bottom: 492}
+	work := resolvePopupWorkArea(mainRightDocked, monitors, primary.Work)
+	if work != leftNeg.Work {
+		t.Fatalf("resolvePopupWorkArea = %+v, want %+v", work, leftNeg.Work)
+	}
+	px, py := PopupPlacement(mainRightDocked, w144, h144, work, popupGapPx)
+	if px != mainRightDocked.Left-w144-popupGapPx || py != 300 {
+		t.Fatalf("negative monitor right-docked popup = (%d,%d), want (%d,300)", px, py, mainRightDocked.Left-w144-popupGapPx)
+	}
+	if px < leftNeg.Work.Left || px+w144 > leftNeg.Work.Right {
+		t.Fatalf("popup X=%d (w=%d) out of negative monitor work %+v", px, w144, leftNeg.Work)
+	}
+
+	// Owner card near left edge of negative-coordinate monitor flips popup to right side.
+	mainLeftDocked := Rect{Left: -2552, Top: 300, Right: -2340, Bottom: 492}
+	workLeft := resolvePopupWorkArea(mainLeftDocked, monitors, primary.Work)
+	if workLeft != leftNeg.Work {
+		t.Fatalf("resolvePopupWorkArea(left) = %+v, want %+v", workLeft, leftNeg.Work)
+	}
+	px, py = PopupPlacement(mainLeftDocked, w144, h144, workLeft, popupGapPx)
+	if px != mainLeftDocked.Right+popupGapPx || py != 300 {
+		t.Fatalf("negative monitor left-docked popup = (%d,%d), want (%d,300)", px, py, mainLeftDocked.Right+popupGapPx)
+	}
+
+	// Invalid/sentinel GetWindowRect falls back safely to owner fallback coords.
+	sentinelRC := Rect{Left: -32000, Top: -32000, Right: -31850, Bottom: -31850}
+	fb := resolvePopupOwnerRect(sentinelRC, true, false, -300, 200, 148, 162)
+	if fb != (Rect{Left: -300, Top: 200, Right: -152, Bottom: 362}) {
+		t.Fatalf("sentinel fallback rect = %+v", fb)
+	}
+	iconicRC := Rect{Left: 100, Top: 100, Right: 248, Bottom: 262}
+	fbIconic := resolvePopupOwnerRect(iconicRC, true, true, 1764, 400, 148, 162)
+	if fbIconic != (Rect{Left: 1764, Top: 400, Right: 1912, Bottom: 562}) {
+		t.Fatalf("iconic fallback rect = %+v", fbIconic)
+	}
+
+	// Cross-DPI layout and hit-test consistency across 96 / 144 / 192 DPI.
+	for _, dpi := range []uint32{96, 144, 192} {
+		pw, ph := popupScaledSize(dpi, 100, 100)
+		lay := computePopupLayout(pw, ph, dpi, 100)
+		cx := (lay.closeRC.Left + lay.closeRC.Right) / 2
+		cy := (lay.closeRC.Top + lay.closeRC.Bottom) / 2
+		if !PopupCloseHitTest(cx, cy, pw, ph, dpi, 100) {
+			t.Fatalf("dpi=%d close hit failed at (%d,%d)", dpi, cx, cy)
+		}
+		for i, want := range popupTabOrder {
+			rc := lay.tabRCs[i]
+			tx := (rc.Left + rc.Right) / 2
+			ty := (rc.Top + rc.Bottom) / 2
+			if got := PopupTabHitTest(tx, ty, pw, ph, dpi, 100); got != want {
+				t.Fatalf("dpi=%d tab %d hit = %v, want %v", dpi, i, got, want)
+			}
+		}
+	}
+}
